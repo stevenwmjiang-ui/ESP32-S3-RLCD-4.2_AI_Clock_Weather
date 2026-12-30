@@ -546,9 +546,14 @@ void CustomLcdDisplay::DataUpdateTask(void *arg) {
                                                   ds == kDeviceStateActivating ||
                                                   ds == kDeviceStateFatalError);
                     if ((in_audio_session || needs_attention) && !pomo_running) {
+                        // ⚠️ 登记"交互结束后要回待机页"必须放在 display_mode_ 判断之外。
+                        // 音乐播放时 SwitchToMusicPage() 已经把页面切到对话页，
+                        // 若只在"需要切页"的分支里置标志，标志永远是 false ——
+                        // 于是「播放中唤醒 → 说停止播放 → 回到空闲」这条路径
+                        // 没有任何逻辑把屏幕切回大时钟，一直卡在对话页显示"待命"。
+                        self->auto_chat_page_ = true;
                         if (self->display_mode_ != MODE_MUSIC) {
                             self->display_mode_ = MODE_MUSIC;
-                            self->auto_chat_page_ = true;
                             self->ApplyDisplayMode();
                             ESP_LOGI(TAG, "对话开始（状态 %d），自动切换到对话页", static_cast<int>(ds));
                         }
@@ -556,15 +561,10 @@ void CustomLcdDisplay::DataUpdateTask(void *arg) {
                         if (ds == kDeviceStateListening) {
                             self->ResetChatHistoryInternal();
                         }
-                    } else if (ds == kDeviceStateIdle && self->auto_chat_page_) {
-                        // 番茄钟在跑 / 音乐在播时不要抢页面
-                        if (!pomo_running && !app.IsMusicPlaying()) {
-                            self->display_mode_ = MODE_WEATHER;
-                            self->ApplyDisplayMode();
-                            ESP_LOGI(TAG, "对话结束，自动返回待机页");
-                        }
-                        self->auto_chat_page_ = false;
                     }
+                    // 返回待机页的判定放在下面的每秒分支里（6.6），不在状态跳变边沿做：
+                    // 边沿只有一次机会，若那一刻音乐还在播/番茄钟在跑就会错过，
+                    // 之后再也没有状态变化把页面切回去。
                 }
 
                 last_ds = ds;
@@ -583,6 +583,21 @@ void CustomLcdDisplay::DataUpdateTask(void *arg) {
                         ESP_LOGI(TAG, "系统信息展示结束，返回待机页");
                     }
                 }
+            }
+
+            // 6.6 交互/播放结束后返回待机大时钟（每秒判定）
+            //     条件全部满足才切，并且不满足时保留待办（不清标志）：
+            //       - 设备空闲（不在聆听/说话/连接）
+            //       - 当前停在对话页
+            //       - 没有音乐在播（刚说"停止播放"时 IsMusicPlaying 已经变 false）
+            //       - 番茄钟没在跑（番茄钟页面优先）
+            if (self->auto_chat_page_ && ds == kDeviceStateIdle &&
+                self->display_mode_ == MODE_MUSIC && !app.IsMusicPlaying() &&
+                PomodoroManager::getInstance().getState() == PomodoroManager::IDLE) {
+                self->display_mode_ = MODE_WEATHER;
+                self->ApplyDisplayMode();
+                self->auto_chat_page_ = false;
+                ESP_LOGI(TAG, "交互/播放结束，返回待机大时钟页");
             }
 
             // 7. 对话页慢速滚动驱动（1 行 / 秒）
