@@ -163,74 +163,28 @@ private:
         int psram_percent = total_psram > 0 ? 
                            (int)(((total_psram - free_psram) * 100.0f) / total_psram) : 0;
         
-        // 详细格式（单份内容，用于鱼咬尾拼接）
-        snprintf(info, sizeof(info), 
+        // 精简到 7 行：对话页正文区高 252px（约 10 行），一屏放得下，
+        // 不再需要鱼咬尾动画。格式串的占位符顺序/个数必须与下面的实参保持一致。
+        snprintf(info, sizeof(info),
                  "=== 系统信息 ===\n"
-                 "CPU: %luMHz\n"
-                 "运行: %luh%lumin\n"
-                 "SRAM: \n %dKB/%dKB (%d%%)\n"
-                 "PSRAM: \n %dMB/%dMB (%d%%)\n"
-                 "电池: %d%% %s\n"
-                 "WiFi: %s\n"
-                 "==============\n"
-                 "\n",  // 分隔符
+                 "CPU %luMHz 运行 %luh%lumin\n"
+                 "SRAM %d/%dKB (%d%%)\n"
+                 "PSRAM %d/%dMB (%d%%)\n"
+                 "电池 %d%% %s\n"
+                 "WiFi %s\n"
+                 "================",
                  cpu_freq_mhz,
                  uptime_hours, uptime_mins,
                  (total_heap - free_heap) / 1024, total_heap / 1024, heap_percent,
                  (total_psram - free_psram) / 1024 / 1024, total_psram / 1024 / 1024, psram_percent,
                  battery_level, charging ? "充电中" : "放电中",
                  wifi_status);
-        
+
+        // 上屏交给 CustomLcdDisplay::ShowSystemInfoText()。
+        // 旧实现取 GetChatStatusLabel() -> chat_status_label_，而当前三页面
+        // 从未创建该控件，if (chat_label) 恒为假，长按只剩串口日志。
         if (display_) {
-            lv_obj_t* chat_label = display_->GetChatStatusLabel();
-            if (chat_label) {
-                // 暂停 DataUpdateTask 对 UI 的更新（避免锁竞争导致 watchdog 超时）
-                display_->SetShowingSystemInfo(true);
-                
-                {
-                    DisplayLockGuard lock(display_);
-                    
-                    // 先删除旧动画（防止冲突）
-                    lv_anim_delete(chat_label, nullptr);
-                    
-                    // 🐟 鱼咬尾：拼接两份相同内容
-                    std::string info_double = std::string(info) + std::string(info);
-                    
-                    // 🔑 关键修复：切换到 TOP_LEFT 绝对定位
-                    // 原因：label 初始化时用的是 LV_ALIGN_LEFT_MID（居中对齐），
-                    // LVGL 内部会存储这个对齐方式，布局刷新时会重新计算位置，
-                    // 导致动画里 set_y 设的值被覆盖。
-                    // 切换到 TOP_LEFT 后，Y=0 就是父容器顶部，动画不会被干扰。
-                    const int text_x = 64 + 20;  // emotion_w + 间距，保持文字在分隔线右侧
-                    lv_obj_align(chat_label, LV_ALIGN_TOP_LEFT, text_x, 0);
-                    
-                    lv_label_set_text(chat_label, info_double.c_str());
-                    lv_label_set_long_mode(chat_label, LV_LABEL_LONG_WRAP);
-                    
-                    // 强制计算布局，获取实际高度
-                    lv_obj_update_layout(chat_label);
-                    int label_h = lv_obj_get_height(chat_label);  // 双份内容的总高度
-                    int single_h = label_h / 2;  // 单份内容高度
-                    
-                    // 🐟 鱼咬尾动画原理：
-                    // 内容 = [A][A]（两份完全相同的文字首尾相接）
-                    // Y=0 时显示第一个 A 的开头
-                    // 向上滚动到 Y=-single_h 时，显示第二个 A 的开头
-                    // 因为两个 A 完全一样，动画重复跳回 Y=0 时视觉上无缝衔接！
-                    lv_anim_t a;
-                    lv_anim_init(&a);
-                    lv_anim_set_var(&a, chat_label);
-                    lv_anim_set_values(&a, 0, -single_h);
-                    lv_anim_set_delay(&a, 1500);  // 开始前停顿 1.5 秒，让用户先看到开头
-                    lv_anim_set_duration(&a, single_h * 30);  // 速度：每像素 30ms
-                    lv_anim_set_repeat_count(&a, LV_ANIM_REPEAT_INFINITE);
-                    lv_anim_set_repeat_delay(&a, 0);  // 无缝重复，不停顿
-                    lv_anim_set_exec_cb(&a, [](void *obj, int32_t v) {
-                        lv_obj_set_y((lv_obj_t *)obj, v);
-                    });
-                    lv_anim_start(&a);
-                }  // ← DisplayLockGuard 在这里自动释放
-            }
+            display_->ShowSystemInfoText(info);
         }
         
         ESP_LOGI(TAG, "系统信息: CPU=%luMHz, 运行=%luh%lumin, SRAM=%d%%, PSRAM=%d%%, 电量=%d%%", 

@@ -124,6 +124,10 @@ private:
     // 因此：SetChatMessage 只改缓冲 + 置脏，真正的 label 写入按 kChatRenderMinMs 节流，
     // 剩余内容交给 DataUpdateTask 的 1 秒节拍做“一行一步”的慢速滚动。
     static const uint32_t kChatRenderMinMs  = 700;    // 两次真实渲染的最小间隔
+
+    // 长按 KEY 显示系统信息的停留时长，以及到点时刻（0 = 未在展示）
+    static const uint32_t kSystemInfoHoldMs = 15 * 1000;
+    uint32_t system_info_until_ms_ = 0;
     static const size_t   kChatMaxChars     = 1000;   // 历史总字节上限（按整行裁剪）
     static const int      kChatMaxLines     = 24;     // 历史最大行数
     static const size_t   kChatMaxMsgChars  = 300;    // 单条消息最大字符数
@@ -192,6 +196,10 @@ public:
     
     // 系统信息滚动控制（供 CustomBoard 设置标志，避免 DataUpdateTask 锁竞争）
     void SetShowingSystemInfo(bool showing) { showing_system_info_ = showing; }
+
+    // 长按 KEY：把系统信息写到对话页正文区，并在 kSystemInfoHoldMs 后自动返回待机页。
+    // 要求调用方已完成数据采集，这里只负责上屏（内部自行加锁）。
+    void ShowSystemInfoText(const char* text);
     
     // 省电模式：记录用户活动，唤醒省电模式
     void NotifyUserActivity();

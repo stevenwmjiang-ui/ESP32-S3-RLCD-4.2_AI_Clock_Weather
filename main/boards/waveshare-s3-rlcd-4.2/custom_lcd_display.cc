@@ -404,6 +404,51 @@ void CustomLcdDisplay::ResetChatHistoryInternal() {
     }
 }
 
+// ===== 长按 KEY：系统信息上屏 =====
+//
+// 旧实现依赖 GetChatStatusLabel() 返回的 chat_status_label_，但当前三页面里
+// 没有任何一处创建该控件（待机页按 UI 01 移除了 AI 对话卡），
+// if (chat_label) 恒为假 → 整段被跳过，只剩末尾的 ESP_LOGI，
+// 表现就是「长按 KEY 屏幕毫无反应，只有串口打印」。
+//
+// 新实现复用对话页正文区（高 252px，约 10 行）：
+//   - 切到对话页后直接写正文 label；
+//   - 内容溢出时由 DataUpdateTask 已有的「1 行 / 秒」慢滚机制自然滚动，
+//     不再挂鱼咬尾动画（那个动画用 lv_obj_set_y 改绝对坐标，
+//     会被 flex 布局重算覆盖，且会污染对话 label 的对齐方式）；
+//   - 15 秒后自动返回待机页，判定逻辑见 data_update_task.cc 的超时分支。
+void CustomLcdDisplay::ShowSystemInfoText(const char* text) {
+    if (text == nullptr || music_chat_status_label_ == nullptr) {
+        ESP_LOGW(TAG, "系统信息无法上屏：对话页正文控件未创建");
+        return;
+    }
+
+    DisplayLockGuard lock(this);
+    NotifyUserActivity();
+
+    // 切到对话页。注意不改 auto_chat_page_：它表示「因对话而临时切页」，
+    // 若置 true，下一轮 idle 的自动回待机逻辑会和这里的 15 秒超时抢页面。
+    if (display_mode_ != MODE_MUSIC) {
+        display_mode_ = MODE_MUSIC;
+        ApplyDisplayMode();
+    }
+
+    lv_label_set_long_mode(music_chat_status_label_, LV_LABEL_LONG_WRAP);
+    lv_label_set_text(music_chat_status_label_, text);
+
+    // 游标复位到第一行；清 dirty，避免下一拍被旧的对话缓冲覆盖
+    chat_dirty_ = false;
+    chat_scroll_y_ = 0;
+    if (music_chat_scroll_ != nullptr) {
+        lv_obj_update_layout(music_chat_scroll_);
+        lv_obj_scroll_to_y(music_chat_scroll_, 0, LV_ANIM_OFF);
+    }
+
+    system_info_until_ms_ = xTaskGetTickCount() * portTICK_PERIOD_MS + kSystemInfoHoldMs;
+    ESP_LOGI(TAG, "系统信息已上屏（对话页正文区），%d 秒后自动返回待机页",
+             static_cast<int>(kSystemInfoHoldMs / 1000));
+}
+
 // ===== AI 消息适配（重写小智的方法，只更新左下角卡片）=====
 
 void CustomLcdDisplay::SetChatMessage(const char* role, const char* content) {
@@ -628,6 +673,8 @@ void CustomLcdDisplay::ApplyDisplayMode() {
 
 void CustomLcdDisplay::CycleDisplayMode() {
     DisplayLockGuard lock(this);
+    // 用户手动切页 = 显式意图，取消「系统信息展示结束后回待机」的待办
+    system_info_until_ms_ = 0;
     // 用户手动切页 = 显式意图，取消“对话结束后自动回待机”的待办，
     // 否则下一轮空闲就会把用户手动选的页面抢回去。
     auto_chat_page_ = false;

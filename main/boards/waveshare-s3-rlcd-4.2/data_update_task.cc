@@ -569,6 +569,21 @@ void CustomLcdDisplay::DataUpdateTask(void *arg) {
                 last_ds = ds;
             }
 
+            // 6.5 长按系统信息：15 秒展示结束后返回待机页
+            //     （只在设备空闲、且没有音乐播放时抢回页面；用有符号差值比较，tick 回绕安全）
+            if (self->system_info_until_ms_ != 0) {
+                uint32_t tick_ms = xTaskGetTickCount() * portTICK_PERIOD_MS;
+                if (static_cast<int32_t>(self->system_info_until_ms_ - tick_ms) <= 0) {
+                    self->system_info_until_ms_ = 0;
+                    if (ds == kDeviceStateIdle && self->display_mode_ == MODE_MUSIC &&
+                        !app.IsMusicPlaying()) {
+                        self->display_mode_ = MODE_WEATHER;
+                        self->ApplyDisplayMode();
+                        ESP_LOGI(TAG, "系统信息展示结束，返回待机页");
+                    }
+                }
+            }
+
             // 7. 对话页慢速滚动驱动（1 行 / 秒）
             //    - 有被节流挡住的更新：先补渲染一次；
             //    - 否则仅在对话页可见、且正文确实溢出可视区时才滚一行；
