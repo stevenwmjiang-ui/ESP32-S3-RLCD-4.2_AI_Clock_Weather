@@ -9,6 +9,7 @@
 #include <algorithm>
 #include <cstring>
 #include <esp_pthread.h>
+#include <cJSON.h>
 
 #include "application.h"
 #include "display.h"
@@ -102,7 +103,123 @@ void McpServer::AddCommonTools() {
                 return std::string("当前没有在播放音乐");
             }
             app.StopMusicPlayback();
+            app.ClearMusicPlaylist();   // 用户主动停止 = 整个队列结束，不再自动续播
             return std::string("已停止音乐播放");
+        });
+
+    AddTool("self.music.search",
+        "Search free / Creative-Commons licensed music on Internet Archive directly from the device and start "
+        "playing it. Non-blocking: it returns immediately and playback begins a few seconds later.\n"
+        "USE THIS as a fallback whenever your own music search finds nothing, or when the user just says "
+        "'播放点音乐 / 随便来一首 / 换个口味'.\n"
+        "Args:\n"
+        "  `keyword`: artist, genre or mood. English works best on this source, e.g. 'jazz', 'lofi hip hop', "
+        "'classical piano', 'chopin', 'deep house'.\n"
+        "  `candidates`: how many items to inspect, 1-8 (default 6).",
+        PropertyList({
+            Property("keyword", kPropertyTypeString),
+            Property("candidates", kPropertyTypeInteger, 6, 1, 8)
+        }),
+        [](const PropertyList& properties) -> ReturnValue {
+            auto& app = Application::GetInstance();
+            std::string keyword = properties["keyword"].value<std::string>();
+            int candidates = properties["candidates"].value<int>();
+            if (!app.SearchAndPlayFromArchive(keyword, candidates)) {
+                return std::string("搜索未能启动：关键词为空，或已有一次搜索正在进行");
+            }
+            return std::string("已开始搜索，找到后会立刻播放；播完会自动接下一首，"
+                               "可用 self.music.next 切歌、self.music.stop 停止");
+        });
+
+    AddTool("self.music.next",
+        "Skip to the next track in the current playback queue. "
+        "Use when the user says '下一首', '切歌', '换一首', 'next song'. "
+        "Returns false when there is no queue or the queue is exhausted.",
+        PropertyList(),
+        [](const PropertyList&) -> ReturnValue {
+            auto& app = Application::GetInstance();
+            if (!app.PlayNextTrack()) {
+                return std::string("没有下一首了（当前队列只有一首或已播完）");
+            }
+            return std::string("已切到下一首");
+        });
+
+    AddTool("self.music.prev",
+        "Go back to the previous track in the current playback queue. "
+        "Use when the user says '上一首', '退回上一首', 'previous song'.",
+        PropertyList(),
+        [](const PropertyList&) -> ReturnValue {
+            auto& app = Application::GetInstance();
+            if (!app.PlayPreviousTrack()) {
+                return std::string("已经是第一首，没有上一首");
+            }
+            return std::string("已切到上一首");
+        });
+
+    AddTool("self.music.playlist",
+        "Queue several tracks at once on the device and start playing one of them. The device auto-advances when "
+        "a track finishes, and self.music.next / self.music.prev work on this queue.\n"
+        "PREFER THIS over self.music.play_url whenever you have more than one candidate, so the user can skip "
+        "tracks without asking you again.\n"
+        "Args:\n"
+        "  `tracks`: a JSON array string with up to 8 items, e.g. "
+        "[{\"url\":\"https://host/a.mp3\",\"title\":\"晴天\",\"artist\":\"周杰伦\"},"
+        "{\"url\":\"https://host/b.mp3\",\"title\":\"稻香\",\"artist\":\"周杰伦\"}]\n"
+        "  `start_index`: which item to play first (0-based, default 0).",
+        PropertyList({
+            Property("tracks", kPropertyTypeString),
+            Property("start_index", kPropertyTypeInteger, 0, 0, 7)
+        }),
+        [](const PropertyList& properties) -> ReturnValue {
+            std::string json = properties["tracks"].value<std::string>();
+            int start = properties["start_index"].value<int>();
+
+            cJSON* root = cJSON_Parse(json.c_str());
+            if (root == nullptr) {
+                return std::string("tracks 不是合法 JSON：请传 [{\"url\":\"...\",\"title\":\"...\",\"artist\":\"...\"}]");
+            }
+            std::vector<Application::MusicTrack> tracks;
+            if (cJSON_IsArray(root)) {
+                int n = cJSON_GetArraySize(root);
+                for (int i = 0; i < n && static_cast<int>(tracks.size()) < 8; i++) {
+                    cJSON* item = cJSON_GetArrayItem(root, i);
+                    cJSON* u = item ? cJSON_GetObjectItemCaseSensitive(item, "url") : nullptr;
+                    if (!cJSON_IsString(u) || u->valuestring[0] == '\0') {
+                        continue;
+                    }
+                    Application::MusicTrack t;
+                    t.url = u->valuestring;
+                    cJSON* ti = item ? cJSON_GetObjectItemCaseSensitive(item, "title") : nullptr;
+                    cJSON* ar = item ? cJSON_GetObjectItemCaseSensitive(item, "artist") : nullptr;
+                    t.title = cJSON_IsString(ti) ? ti->valuestring : "";
+                    t.artist = cJSON_IsString(ar) ? ar->valuestring : "";
+                    tracks.push_back(std::move(t));
+                }
+            }
+            cJSON_Delete(root);
+
+            if (tracks.empty()) {
+                return std::string("tracks 里没有可用的 url 字段");
+            }
+            if (start < 0 || start >= static_cast<int>(tracks.size())) {
+                start = 0;
+            }
+            auto& app = Application::GetInstance();
+            if (!app.PlayMusicPlaylist(tracks, static_cast<size_t>(start))) {
+                return std::string("队列启动失败：请检查网络，或音频输出正被占用");
+            }
+            char msg[64];
+            snprintf(msg, sizeof(msg), "已加入 %d 首，开始播放第 %d 首",
+                     static_cast<int>(tracks.size()), start + 1);
+            return std::string(msg);
+        });
+
+    AddTool("self.music.status",
+        "Query what music is playing right now: title, position in the queue, elapsed and total time. "
+        "Use when the user asks '这是什么歌', '播放到哪了', '还剩多久', '现在放的是哪首'.",
+        PropertyList(),
+        [](const PropertyList&) -> ReturnValue {
+            return Application::GetInstance().GetMusicStatusText();
         });
 
     auto backlight = board.GetBacklight();

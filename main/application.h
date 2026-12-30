@@ -12,6 +12,8 @@
 #include <map>
 #include <memory>
 #include <atomic>
+#include <vector>
+#include <functional>
 
 #include "protocol.h"
 #include "ota.h"
@@ -125,6 +127,31 @@ public:
     AudioService& GetAudioService() { return audio_service_; }
 
     /**
+     * ===== P2：播放队列 / 切歌 / 状态 / Internet Archive 兜底搜索 =====
+     *
+     * 云端搜索到多首候选时可用 PlayMusicPlaylist 一次性建队列；self.music.play_url
+     * 仍表示"单曲播放"（等价于长度为 1 的队列）。队列由本类持有：一首播完自动续播，
+     * 全部播完或用户主动停止时清空。
+     */
+    struct MusicTrack {
+        std::string url;
+        std::string title;
+        std::string artist;
+    };
+    bool PlayMusicPlaylist(const std::vector<MusicTrack>& tracks, size_t start_index = 0);
+    bool PlayNextTrack();
+    bool PlayPreviousTrack();
+    void ClearMusicPlaylist();
+    std::string GetMusicStatusText();
+
+    /**
+     * 后台搜索 Internet Archive（免 API Key、公共域/CC 授权音乐合集）并播放。
+     * 返回 true 仅表示"搜索任务已启动"，实际播放在几秒后经播放队列开始 ——
+     * MCP 工具处理线程跑在协议接收任务上，不能阻塞发 HTTP，否则会卡住音频链路。
+     */
+    bool SearchAndPlayFromArchive(const std::string& keyword, int candidates = 6);
+
+    /**
      * ===== 外部音频源仲裁 =====
      *
      * 在线音乐（MusicPlaybackTask）与番茄钟白噪音（WhiteNoiseTask）都绕过
@@ -193,6 +220,17 @@ private:
     // 外部音频仲裁：下标 = (int)ExternalAudio，0（kNone）不使用
     std::function<void()> external_audio_stop_[3];
     std::atomic<int> active_external_audio_{0};
+
+    // 播放队列（music_playback_mutex_ 保护）
+    std::vector<MusicTrack> music_playlist_;
+    int music_index_ = -1;
+    // Internet Archive 搜索任务
+    std::atomic<bool> music_search_running_{false};
+    TaskHandle_t music_search_task_handle_ = nullptr;
+
+    bool PlayMusicFromUrlInternal(const std::string& url, const std::string& title, const std::string& artist,
+                                  const std::string& lyric, const std::string& lyric_url, bool skip_repeat_guard);
+    void RunArchiveSearch(std::string keyword, int candidates);
 
     int clock_ticks_ = 0;
     TaskHandle_t activation_task_handle_ = nullptr;

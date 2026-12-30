@@ -12,12 +12,15 @@
 
 #include <cstring>
 #include <algorithm>
+#include <cctype>
 #include <esp_log.h>
 #include <cJSON.h>
 #include <driver/gpio.h>
 #include <arpa/inet.h>
 #include <font_awesome.h>
 #include <esp_heap_caps.h>
+#include <esp_http_client.h>
+#include <esp_crt_bundle.h>
 #include "esp_audio_dec_default.h"
 #include "esp_audio_simple_dec.h"
 #include "esp_audio_simple_dec_default.h"
@@ -32,6 +35,143 @@ struct MusicPlaybackTaskArgs {
     std::string title;
     std::string artist;
     std::string lyric_url;
+};
+
+// ===== Internet Archive 兜底搜索用到的轻量 HTTP/字符串工具 =====
+
+// 搜索后端可在编译期替换（响应需保持 advancedsearch.php + metadata/<id> 的格式兼容）：
+//   idf.py -DSDKCONFIG_DEFAULTS=... 或在 CMake 里 add_compile_definitions(MUSIC_SEARCH_BASE_URL=\"...\")
+// ⚠️ 实测（2026-12-30，国内网络）：archive.org 的 DNS 被污染、443 直接 connection refused，
+//    Jamendo 的音频主机 dl/prod-*.jamendo.com 与 SomaFM 的 ice1.somafm.com 同样不可达，
+//    FMA 的 files.freemusicarchive.org 返回 403。因此这条兜底路在国内需要换成
+//    自建服务或国内可达的镜像，否则工具只会返回"没找到可播放的音乐"。
+#ifndef MUSIC_SEARCH_BASE_URL
+#define MUSIC_SEARCH_BASE_URL "https://archive.org"
+#endif
+
+// 响应体一律收进 PSRAM 缓冲区：本机空闲 SRAM 只有 60 多 KB，
+// 而 archive.org 的 metadata 对大合集能有几百 KB，用 std::string 会把内部 RAM 吃穿。
+struct PsramBuf {
+    char* data = nullptr;
+    size_t cap = 0;
+    size_t len = 0;
+};
+
+esp_err_t http_collect_handler(esp_http_client_event_t* evt) {
+    if (evt->event_id == HTTP_EVENT_ON_DATA && evt->user_data != nullptr) {
+        auto* buf = static_cast<PsramBuf*>(evt->user_data);
+        if (buf->data != nullptr && buf->len + static_cast<size_t>(evt->data_len) < buf->cap) {
+            memcpy(buf->data + buf->len, evt->data, evt->data_len);
+            buf->len += static_cast<size_t>(evt->data_len);
+        }
+    }
+    return ESP_OK;
+}
+
+// GET 一个 JSON 接口，最多收 max_bytes（超出即丢弃，调用方按截断内容解析）。
+// esp_http_client 默认会自动跟随 3xx（archive.org 的 download 链接会 302 到具体节点）。
+bool HttpGetJson(const std::string& url, char* out, size_t cap, size_t& out_len, int timeout_ms) {
+    PsramBuf holder;
+    holder.data = out;
+    holder.cap = cap;
+
+    esp_http_client_config_t cfg = {};
+    cfg.url = url.c_str();
+    cfg.event_handler = http_collect_handler;
+    cfg.user_data = &holder;
+    cfg.timeout_ms = timeout_ms;
+    cfg.crt_bundle_attach = esp_crt_bundle_attach;
+
+    esp_http_client_handle_t client = esp_http_client_init(&cfg);
+    if (client == nullptr) {
+        return false;
+    }
+    std::string ua = SystemInfo::GetUserAgent();
+    esp_http_client_set_header(client, "User-Agent", ua.c_str());
+    esp_err_t err = esp_http_client_perform(client);
+    int status = esp_http_client_get_status_code(client);
+    esp_http_client_cleanup(client);
+
+    out_len = holder.len;
+    if (out != nullptr && holder.len < cap) {
+        out[holder.len] = '\0';   // 便于直接交给 cJSON
+    }
+    if (err != ESP_OK || status != 200 || holder.len == 0) {
+        ESP_LOGW(TAG, "音乐搜索 HTTP 失败: status=%d err=%d url=%.120s", status, err, url.c_str());
+        return false;
+    }
+    return true;
+}
+
+std::string UrlEncode(const std::string& in) {
+    static const char* kHex = "0123456789ABCDEF";
+    std::string out;
+    out.reserve(in.size() * 3);
+    for (unsigned char c : in) {
+        if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') ||
+            c == '-' || c == '_' || c == '.' || c == '~') {
+            out.push_back(static_cast<char>(c));
+        } else {
+            out.push_back('%');
+            out.push_back(kHex[c >> 4]);
+            out.push_back(kHex[c & 0x0F]);
+        }
+    }
+    return out;
+}
+
+// 自带 memmem 的等价实现：newlib 的 memmem 需要 _GNU_SOURCE 才声明，
+// 依赖它容易在别的工具链版本上变成隐式声明错误。
+const char* MemFind(const char* hay, size_t hay_len, const char* needle, size_t needle_len) {
+    if (hay == nullptr || needle == nullptr || needle_len == 0 || hay_len < needle_len) {
+        return nullptr;
+    }
+    for (size_t i = 0; i + needle_len <= hay_len; i++) {
+        if (hay[i] == needle[0] && memcmp(hay + i, needle, needle_len) == 0) {
+            return hay + i;
+        }
+    }
+    return nullptr;
+}
+
+// 在（可能被截断的）metadata 文本里找第一个 .mp3 文件名。
+// 这里刻意不用 cJSON：合集元数据动辄几百 KB，截断后 JSON 解析必然失败，
+// 而字符串扫描只要前面的文件项完整就够用。
+bool FindFirstMp3Name(const char* json, size_t len, std::string& file_name) {
+    static const char kKey[] = "\"name\":\"";
+    const size_t kKeyLen = sizeof(kKey) - 1;
+    size_t pos = 0;
+    while (pos + kKeyLen < len) {
+        const char* hit = MemFind(json + pos, len - pos, kKey, kKeyLen);
+        if (hit == nullptr) {
+            break;
+        }
+        const char* start = hit + kKeyLen;
+        const char* end = static_cast<const char*>(memchr(start, '"', json + len - start));
+        pos = static_cast<size_t>(start - json);
+        if (end == nullptr) {
+            break;   // 值被截断，放弃后续
+        }
+        size_t name_len = static_cast<size_t>(end - start);
+        if (name_len > 4 && name_len < 200) {
+            std::string name(start, name_len);
+            std::string suffix = name.substr(name.size() - 4);
+            std::transform(suffix.begin(), suffix.end(), suffix.begin(),
+                           [](unsigned char ch) { return static_cast<char>(::tolower(ch)); });
+            if (suffix == ".mp3" && name.find('/') == std::string::npos && name.find('"') == std::string::npos) {
+                file_name = name;
+                return true;
+            }
+        }
+        pos = static_cast<size_t>(end - json) + 1;
+    }
+    return false;
+}
+
+struct MusicSearchArgs {
+    Application* app = nullptr;
+    std::string keyword;
+    int candidates = 6;
 };
 }  // namespace
 
@@ -1159,13 +1299,116 @@ void Application::ReleaseExternalAudio(ExternalAudio src) {
 
 bool Application::PlayMusicFromUrl(const std::string& url, const std::string& title, const std::string& artist,
                                    const std::string& lyric, const std::string& lyric_url) {
+    // 云端直接点播单曲：等价于长度为 1 的播放队列，播完就结束（不自动续播）。
+    ClearMusicPlaylist();
+    return PlayMusicFromUrlInternal(url, title, artist, lyric, lyric_url, false);
+}
+
+bool Application::PlayMusicPlaylist(const std::vector<MusicTrack>& tracks, size_t start_index) {
+    if (tracks.empty() || start_index >= tracks.size()) {
+        return false;
+    }
+    {
+        std::lock_guard<std::mutex> lock(music_playback_mutex_);
+        music_playlist_ = tracks;
+        music_index_ = static_cast<int>(start_index);
+    }
+    const MusicTrack track = tracks[start_index];
+    if (!PlayMusicFromUrlInternal(track.url, track.title, track.artist, "", "", true)) {
+        ClearMusicPlaylist();
+        return false;
+    }
+    return true;
+}
+
+bool Application::PlayNextTrack() {
+    MusicTrack next_track;
+    {
+        std::lock_guard<std::mutex> lock(music_playback_mutex_);
+        if (music_playlist_.empty()) {
+            return false;
+        }
+        int idx = music_index_ + 1;
+        if (idx >= static_cast<int>(music_playlist_.size())) {
+            return false;   // 已经是最后一首
+        }
+        music_index_ = idx;
+        next_track = music_playlist_[idx];
+    }
+    return PlayMusicFromUrlInternal(next_track.url, next_track.title, next_track.artist, "", "", true);
+}
+
+bool Application::PlayPreviousTrack() {
+    MusicTrack prev_track;
+    {
+        std::lock_guard<std::mutex> lock(music_playback_mutex_);
+        if (music_playlist_.empty()) {
+            return false;
+        }
+        int idx = music_index_ - 1;
+        if (idx < 0) {
+            return false;
+        }
+        music_index_ = idx;
+        prev_track = music_playlist_[idx];
+    }
+    return PlayMusicFromUrlInternal(prev_track.url, prev_track.title, prev_track.artist, "", "", true);
+}
+
+void Application::ClearMusicPlaylist() {
+    std::lock_guard<std::mutex> lock(music_playback_mutex_);
+    music_playlist_.clear();
+    music_index_ = -1;
+}
+
+std::string Application::GetMusicStatusText() {
+    bool playing = IsMusicPlaying();
+    std::string title;
+    int index = -1;
+    int total = 0;
+    {
+        std::lock_guard<std::mutex> lock(music_playback_mutex_);
+        title = current_music_title_;
+        index = music_index_;
+        total = static_cast<int>(music_playlist_.size());
+    }
+    uint32_t cur_ms = GetMusicProgressMs();
+    uint32_t tot_ms = GetMusicTotalMs();
+
+    char buf[224];
+    if (!playing || title.empty()) {
+        if (total > 0) {
+            snprintf(buf, sizeof(buf), "当前没有在播放音乐，队列里还有 %d 首", total);
+        } else {
+            snprintf(buf, sizeof(buf), "当前没有在播放音乐");
+        }
+        return std::string(buf);
+    }
+    if (tot_ms > 0) {
+        snprintf(buf, sizeof(buf),
+                 "正在播放：%s。队列第 %d/%d 首，已播放 %d:%02d，总时长 %d:%02d",
+                 title.c_str(), index + 1, total,
+                 static_cast<int>(cur_ms / 60000), static_cast<int>((cur_ms / 1000) % 60),
+                 static_cast<int>(tot_ms / 60000), static_cast<int>((tot_ms / 1000) % 60));
+    } else {
+        snprintf(buf, sizeof(buf), "正在播放：%s。队列第 %d/%d 首，已播放 %d:%02d（总时长未知）",
+                 title.c_str(), index + 1, total,
+                 static_cast<int>(cur_ms / 60000), static_cast<int>((cur_ms / 1000) % 60));
+    }
+    return std::string(buf);
+}
+
+bool Application::PlayMusicFromUrlInternal(const std::string& url, const std::string& title, const std::string& artist,
+                                           const std::string& lyric, const std::string& lyric_url,
+                                           bool skip_repeat_guard) {
     if (url.empty()) {
         return false;
     }
 
     // 防重播保护：同一 URL 在播放结束后 15 秒内不允许重复启动
-    // 防止大模型"播放结束 -> 回答用户 -> 又调一次 play_url"的死循环
-    {
+    // 防止大模型"播放结束 -> 回答用户 -> 又调一次 play_url"的死循环。
+    // 队列切歌（next/prev/自动续播）走 skip_repeat_guard=true，不受该限制。
+    if (!skip_repeat_guard) {
         std::lock_guard<std::mutex> lock(music_playback_mutex_);
         if (!last_played_url_.empty() && last_played_url_ == url && last_play_finished_ms_ > 0) {
             int64_t now_ms = esp_timer_get_time() / 1000;
@@ -1212,8 +1455,18 @@ bool Application::PlayMusicFromUrl(const std::string& url, const std::string& ti
         current_music_url_ = url;
     }
 
-    auto display_title = title.empty() ? "未知歌曲" : title;
-    auto display_artist = artist.empty() ? "未知歌手" : artist;
+    std::string display_title = title.empty() ? "未知歌曲" : title;
+    std::string display_artist = artist.empty() ? "未知歌手" : artist;
+    // 多首队列时把序号并进标题，对话页顶栏覆盖层就能直接显示 "♪ [2/3] 歌名 - 歌手"
+    {
+        std::lock_guard<std::mutex> lock(music_playback_mutex_);
+        if (music_playlist_.size() > 1 && music_index_ >= 0) {
+            char pos[24];
+            snprintf(pos, sizeof(pos), "[%d/%d] ", music_index_ + 1,
+                     static_cast<int>(music_playlist_.size()));
+            display_title = std::string(pos) + display_title;
+        }
+    }
     Schedule([display_title, display_artist]() {
         auto display = Board::GetInstance().GetDisplay();
         // 触发音乐播放时，优先切到音乐页，避免歌词继续显示在首页 AI 卡片
@@ -1651,24 +1904,48 @@ void Application::MusicPlaybackTask(std::string url, std::string title, std::str
                  static_cast<unsigned>(total_output_samples));
         return;
     }
-    if (playback_failed && !notify_failed) {
+    if (playback_failed) {
         ESP_LOGW(TAG, "音乐播放失败，累计读取=%u bytes, 输出=%u samples",
                  static_cast<unsigned>(total_read_bytes),
                  static_cast<unsigned>(total_output_samples));
-        Schedule([display]() {
-            display->SetMusicLyric("播放失败：请稍后重试");
-            display->SetMusicProgress(0, 1);
-            display->ShowNotification("音乐播放失败");
-            if (Application::GetInstance().GetDeviceState() == kDeviceStateIdle) {
-                display->SetStatus(Lang::Strings::STANDBY);
-            }
-        });
+        // 队列模式下这一首坏了就自动跳下一首，不让整条列表断在这里
+        bool has_next = false;
+        {
+            std::lock_guard<std::mutex> lock(music_playback_mutex_);
+            has_next = (music_index_ + 1) < static_cast<int>(music_playlist_.size());
+        }
+        if (has_next) {
+            ESP_LOGW(TAG, "该曲目不可用，跳到队列下一首");
+            Schedule([this]() { PlayNextTrack(); });
+            return;
+        }
+        if (!notify_failed) {
+            Schedule([display]() {
+                display->SetMusicLyric("播放失败：请稍后重试");
+                display->SetMusicProgress(0, 1);
+                display->ShowNotification("音乐播放失败");
+                if (Application::GetInstance().GetDeviceState() == kDeviceStateIdle) {
+                    display->SetStatus(Lang::Strings::STANDBY);
+                }
+            });
+        }
         return;
     }
     if (playback_finished) {
         ESP_LOGI(TAG, "音乐播放结束，累计读取=%u bytes, 输出=%u samples",
                  static_cast<unsigned>(total_read_bytes),
                  static_cast<unsigned>(total_output_samples));
+        // 队列里还有下一首 -> 自动续播，不走"回到待机"的收尾流程
+        bool has_next = false;
+        {
+            std::lock_guard<std::mutex> lock(music_playback_mutex_);
+            has_next = (music_index_ + 1) < static_cast<int>(music_playlist_.size());
+        }
+        if (has_next) {
+            Schedule([this]() { PlayNextTrack(); });
+            return;
+        }
+        ClearMusicPlaylist();
         Schedule([display]() {
             // 清除歌词/聊天消息区域，恢复待命状态
             display->SetMusicLyric("");
@@ -1719,6 +1996,151 @@ void Application::StopMusicPlayback(bool clear_lyric) {
             }
         });
     }
+}
+
+// ===== P2：Internet Archive 兜底搜索 =====
+//
+// 场景：云端音乐技能经常搜不到结果（真机验证时就是"搜索不到 -> 随便推荐一首"）。
+// Internet Archive 的公共域/CC 音乐合集满足三个条件：免 API Key、返回未压缩 JSON、
+// download 直链可被 esp_http_client 跟随 302 后直接当 MP3 流播放。
+//
+// 注意 MCP 工具处理线程跑在协议接收任务上，绝不能在这里同步发 HTTP，
+// 因此本函数只起任务，几秒后通过播放队列开始播放。
+bool Application::SearchAndPlayFromArchive(const std::string& keyword, int candidates) {
+    if (keyword.empty()) {
+        return false;
+    }
+    if (candidates < 1) {
+        candidates = 1;
+    } else if (candidates > 8) {
+        candidates = 8;
+    }
+
+    bool expected = false;
+    if (!music_search_running_.compare_exchange_strong(expected, true)) {
+        ESP_LOGW(TAG, "已有一个音乐搜索在进行，忽略本次请求");
+        return false;
+    }
+
+    auto* args = new MusicSearchArgs{this, keyword, candidates};
+    BaseType_t created = xTaskCreate([](void* arg) {
+        std::unique_ptr<MusicSearchArgs> holder(static_cast<MusicSearchArgs*>(arg));
+        holder->app->RunArchiveSearch(holder->keyword, holder->candidates);
+        vTaskDelete(nullptr);
+    }, "music_search", 8192, args, 2, &music_search_task_handle_);
+
+    if (created != pdPASS) {
+        delete args;
+        music_search_task_handle_ = nullptr;
+        music_search_running_.store(false);
+        ESP_LOGE(TAG, "音乐搜索任务创建失败");
+        return false;
+    }
+    ESP_LOGI(TAG, "启动 Internet Archive 音乐搜索: %s", keyword.c_str());
+    return true;
+}
+
+void Application::RunArchiveSearch(std::string keyword, int candidates) {
+    // 关键词按 UTF-8 边界截到 24 个字符，避免长句把 URL 撑爆
+    std::string kw;
+    size_t i = 0, chars = 0;
+    while (i < keyword.size() && chars < 24) {
+        unsigned char c = static_cast<unsigned char>(keyword[i]);
+        size_t step = 1;
+        if      ((c & 0xE0) == 0xC0) step = 2;
+        else if ((c & 0xF0) == 0xE0) step = 3;
+        else if ((c & 0xF8) == 0xF0) step = 4;
+        if (i + step > keyword.size()) break;
+        kw.append(keyword, i, step);
+        i += step;
+        ++chars;
+    }
+
+    char* search_buf = static_cast<char*>(heap_caps_malloc(16384, MALLOC_CAP_SPIRAM));
+    char* meta_buf = static_cast<char*>(heap_caps_malloc(65536, MALLOC_CAP_SPIRAM));
+    std::vector<MusicTrack> tracks;
+
+    if (search_buf == nullptr || meta_buf == nullptr) {
+        ESP_LOGE(TAG, "音乐搜索缓冲区分配失败");
+    } else {
+        char search_url[420];
+        snprintf(search_url, sizeof(search_url),
+                 "%s/advancedsearch.php"
+                 "?q=%s+AND+mediatype:audio+AND+format:MP3"
+                 "&fl[]=identifier&fl[]=title"
+                 "&sort[]=downloads+desc&rows=%d&page=1&output=json",
+                 MUSIC_SEARCH_BASE_URL, UrlEncode(kw).c_str(), candidates);
+
+        size_t search_len = 0;
+        if (HttpGetJson(search_url, search_buf, 16384, search_len, 12000)) {
+            cJSON* root = cJSON_Parse(search_buf);
+            cJSON* resp = root ? cJSON_GetObjectItemCaseSensitive(root, "response") : nullptr;
+            cJSON* docs = resp ? cJSON_GetObjectItemCaseSensitive(resp, "docs") : nullptr;
+            int n = cJSON_IsArray(docs) ? cJSON_GetArraySize(docs) : 0;
+            ESP_LOGI(TAG, "Internet Archive 命中候选 %d 条", n);
+
+            for (int k = 0; k < n && static_cast<int>(tracks.size()) < 3; k++) {
+                cJSON* doc = cJSON_GetArrayItem(docs, k);
+                cJSON* id_item = doc ? cJSON_GetObjectItemCaseSensitive(doc, "identifier") : nullptr;
+                cJSON* title_item = doc ? cJSON_GetObjectItemCaseSensitive(doc, "title") : nullptr;
+                if (!cJSON_IsString(id_item) || id_item->valuestring[0] == '\0') {
+                    continue;
+                }
+                std::string identifier = id_item->valuestring;
+                std::string album_title = cJSON_IsString(title_item) && title_item->valuestring[0] != '\0'
+                                              ? title_item->valuestring : identifier;
+
+                char meta_url[192];
+                snprintf(meta_url, sizeof(meta_url), "%s/metadata/%s",
+                         MUSIC_SEARCH_BASE_URL, identifier.c_str());
+                size_t meta_len = 0;
+                if (!HttpGetJson(meta_url, meta_buf, 65536, meta_len, 12000)) {
+                    continue;
+                }
+                std::string file_name;
+                if (!FindFirstMp3Name(meta_buf, meta_len, file_name)) {
+                    ESP_LOGD(TAG, "合集 %s 前 %d 字节里没有 mp3", identifier.c_str(), static_cast<int>(meta_len));
+                    continue;
+                }
+
+                MusicTrack track;
+                track.url = std::string(MUSIC_SEARCH_BASE_URL) + "/download/" + identifier + "/" + UrlEncode(file_name);
+                track.title = album_title;
+                track.artist = "Internet Archive";
+                ESP_LOGI(TAG, "候选 %d: %s -> %.90s", static_cast<int>(tracks.size()) + 1,
+                         track.title.c_str(), track.url.c_str());
+                tracks.push_back(std::move(track));
+            }
+            if (root != nullptr) {
+                cJSON_Delete(root);
+            }
+        }
+    }
+
+    if (search_buf != nullptr) {
+        heap_caps_free(search_buf);
+    }
+    if (meta_buf != nullptr) {
+        heap_caps_free(meta_buf);
+    }
+    music_search_running_.store(false);
+
+    if (tracks.empty()) {
+        ESP_LOGW(TAG, "Internet Archive 没有找到可播放的曲目");
+        Schedule([this]() {
+            auto display = Board::GetInstance().GetDisplay();
+            display->SetChatMessage("system", "没找到可播放的音乐，换个关键词试试");
+        });
+        return;
+    }
+
+    auto picked = std::move(tracks);
+    Schedule([this, picked]() {
+        if (!PlayMusicPlaylist(picked, 0)) {
+            auto display = Board::GetInstance().GetDisplay();
+            display->SetChatMessage("system", "音乐开始播放失败，请稍后重试");
+        }
+    });
 }
 
 void Application::UpdateMusicLyric(const std::string& lyric) {
