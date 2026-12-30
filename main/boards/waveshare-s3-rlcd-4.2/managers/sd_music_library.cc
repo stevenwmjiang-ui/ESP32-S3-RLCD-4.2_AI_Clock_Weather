@@ -2,9 +2,10 @@
 #include "sdcard_manager.h"
 
 #include <esp_log.h>
-#include <freertos/FreeRTOS.h>
-#include <freertos/task.h>
+#include <esp_heap_caps.h>
+#include <dirent.h>
 #include <sys/stat.h>
+#include <algorithm>
 #include <cctype>
 #include <cstring>
 
@@ -15,9 +16,31 @@ SdMusicLibrary& SdMusicLibrary::getInstance() {
     return instance;
 }
 
+SdMusicLibrary::~SdMusicLibrary() {
+    if (tracks_ != nullptr) {
+        heap_caps_free(tracks_);
+        tracks_ = nullptr;
+    }
+}
+
+bool SdMusicLibrary::ensurePool() {
+    if (tracks_ != nullptr) {
+        return true;
+    }
+    // 一次性大块分配：>2KB 会被分配器放到 PSRAM，不占宝贵的内部 RAM
+    tracks_ = static_cast<SdTrack*>(
+        heap_caps_malloc(sizeof(SdTrack) * kMaxTracks, MALLOC_CAP_SPIRAM));
+    if (tracks_ == nullptr) {
+        ESP_LOGE(TAG, "曲库内存池分配失败（需要 %d KB PSRAM）",
+                 static_cast<int>(sizeof(SdTrack) * kMaxTracks / 1024));
+        return false;
+    }
+    return true;
+}
+
 namespace {
 
-// 只对 ASCII 做小写化：UTF-8 的多字节序列全部 >=0x80，直接 tolower 会破坏中文
+// 只对 ASCII 做小写化：UTF-8 多字节序列全部 >=0x80，直接 tolower 会破坏中文
 std::string AsciiLower(const std::string& s) {
     std::string out = s;
     for (char& c : out) {
@@ -48,6 +71,16 @@ std::string BasenameNoExt(const std::string& path) {
     return name;
 }
 
+bool EndsWithMp3(const std::string& name) {
+    if (name.size() < 5) {
+        return false;
+    }
+    std::string ext = name.substr(name.size() - 4);
+    std::transform(ext.begin(), ext.end(), ext.begin(),
+                   [](unsigned char ch) { return static_cast<char>(::tolower(ch)); });
+    return ext == ".mp3";
+}
+
 bool IsTrackNumber(const std::string& seg) {
     if (seg.empty() || seg.size() > 3) {
         return false;
@@ -61,7 +94,7 @@ bool IsTrackNumber(const std::string& seg) {
 }
 
 // '歌手 - 歌名' / '01 - 歌手 - 歌名' / '歌名' → artist / title
-// 注意：'-'(0x2D) 不会出现在 UTF-8 多字节序列的后续字节里（那些都 >=0x80），
+// '-'(0x2D) 不会出现在 UTF-8 多字节序列的后续字节里（那些都 >=0x80），
 // 所以按字节查找分隔符对中文文件名是安全的。
 void SplitArtistTitle(const std::string& stem, std::string& artist, std::string& title) {
     std::string work = stem;
@@ -107,6 +140,27 @@ void SplitArtistTitle(const std::string& stem, std::string& artist, std::string&
     }
 }
 
+// 按 UTF-8 字符边界安全复制到定长缓冲，始终 '\0' 结尾。
+// 返回 false 表示发生了截断。
+bool CopyUtf8Bounded(char* dst, size_t cap, const std::string& src) {
+    if (dst == nullptr || cap == 0) {
+        return false;
+    }
+    const size_t limit = cap - 1;
+    size_t n = src.size();
+    if (n > limit) {
+        size_t cut = limit;
+        // 回退到 UTF-8 首字节，避免切出半个汉字
+        while (cut > 0 && (static_cast<unsigned char>(src[cut]) & 0xC0) == 0x80) {
+            --cut;
+        }
+        n = cut;
+    }
+    memcpy(dst, src.data(), n);
+    dst[n] = '\0';
+    return src.size() <= limit;
+}
+
 }  // namespace
 
 std::string SdMusicLibrary::LrcPathFor(const std::string& mp3_path) {
@@ -121,9 +175,13 @@ std::string SdMusicLibrary::LrcPathFor(const std::string& mp3_path) {
 bool SdMusicLibrary::rescan(std::string& err) {
     auto& sd = SdcardManager::getInstance();
     if (!sd.ensureMounted()) {
-        tracks_.clear();
+        count_ = 0;
         scanned_dir_.clear();
         err = "没有检测到 TF 卡（请确认已插好，并格式化为 FAT32）";
+        return false;
+    }
+    if (!ensurePool()) {
+        err = "曲库内存分配失败";
         return false;
     }
 
@@ -131,76 +189,120 @@ bool SdMusicLibrary::rescan(std::string& err) {
     // 依次尝试常见目录，先命中先用；都没有再扫根目录兜底
     const std::string dirs[] = {base + "/music", base + "/Music", base + "/MUSIC", base};
 
-    std::vector<std::string> files;
+    count_ = 0;
     std::string hit_dir;
+    int overflowed = 0;
+    int too_long = 0;
+
     for (const auto& dir : dirs) {
-        files = sd.listFiles(dir.c_str(), ".mp3");
-        if (!files.empty()) {
+        DIR* dp = opendir(dir.c_str());
+        if (dp == nullptr) {
+            continue;
+        }
+
+        int before = count_;
+        struct dirent* entry = nullptr;
+        // 边读边直接写进 PSRAM 池：不经过 vector<string> 中转，
+        // 否则上千个条目会在内部 RAM 造成约百 KB 的瞬时峰值。
+        while ((entry = readdir(dp)) != nullptr) {
+            if (entry->d_type == DT_DIR) {
+                continue;
+            }
+            if (entry->d_name[0] == '.') {
+                continue;   // 隐藏文件与 "." / ".."
+            }
+            std::string name(entry->d_name);
+            if (!EndsWithMp3(name)) {
+                continue;
+            }
+            if (count_ >= kMaxTracks) {
+                ++overflowed;
+                continue;
+            }
+
+            std::string full = dir + "/" + name;
+            SdTrack& slot = tracks_[count_];
+            // 路径被截断会导致后面 fopen 失败，宁可丢弃这条并告警，也不发坏路径
+            if (!CopyUtf8Bounded(slot.path, sizeof(slot.path), full)) {
+                ++too_long;
+                continue;
+            }
+
+            std::string stem = BasenameNoExt(name);
+            std::string artist;
+            std::string title;
+            SplitArtistTitle(stem, artist, title);
+            if (title.empty()) {
+                title = stem;
+            }
+            CopyUtf8Bounded(slot.title, sizeof(slot.title), title);
+            CopyUtf8Bounded(slot.artist, sizeof(slot.artist), artist);
+            ++count_;
+        }
+        closedir(dp);
+
+        if (count_ > before) {
             hit_dir = dir;
-            break;
+            break;   // 只认第一个有 mp3 的目录（不递归子目录）
         }
     }
 
-    tracks_.clear();
-    if (files.empty()) {
+    if (count_ == 0) {
         scanned_dir_.clear();
         err = "TF 卡里没有找到 .mp3 文件（建议放到 " + base + "/music/ 下）";
         return false;
     }
 
     scanned_dir_ = hit_dir;
-    for (const auto& path : files) {
-        if (static_cast<int>(tracks_.size()) >= kMaxTracks) {
-            ESP_LOGW(TAG, "曲目超过 %d 首，后续忽略（已按文件名截断）", kMaxTracks);
-            break;
-        }
-        SdTrack track;
-        track.path = path;
-        std::string stem = BasenameNoExt(path);
-        SplitArtistTitle(stem, track.artist, track.title);
-        if (track.title.empty()) {
-            track.title = stem;
-        }
-        tracks_.push_back(std::move(track));
-    }
-
-    scan_tick_ms_ = xTaskGetTickCount() * portTICK_PERIOD_MS;
     err.clear();
-    ESP_LOGI(TAG, "曲库扫描完成：%d 首，目录 %s", count(), scanned_dir_.c_str());
+    if (overflowed > 0) {
+        ESP_LOGW(TAG, "曲目超过 %d 首上限，丢弃 %d 首", kMaxTracks, overflowed);
+    }
+    if (too_long > 0) {
+        ESP_LOGW(TAG, "%d 个文件路径超过 %d 字节被跳过（请缩短文件名）",
+                 too_long, static_cast<int>(sizeof(SdTrack::path)));
+    }
+    ESP_LOGI(TAG, "曲库扫描完成：%d 首，目录 %s，曲库池 %d KB(PSRAM)",
+             count_, scanned_dir_.c_str(),
+             static_cast<int>(sizeof(SdTrack) * kMaxTracks / 1024));
     return true;
 }
 
-std::vector<SdTrack> SdMusicLibrary::search(const std::string& keyword, int limit) const {
-    std::vector<SdTrack> out;
+void SdMusicLibrary::search(const std::string& keyword, int limit, std::vector<uint16_t>& out) const {
+    out.clear();
+    if (tracks_ == nullptr) {
+        return;
+    }
     const std::string kw = AsciiLower(Trim(keyword));
 
-    for (const auto& track : tracks_) {
+    for (int i = 0; i < count_; ++i) {
+        const SdTrack& t = tracks_[i];
         if (!kw.empty()) {
-            std::string hay = AsciiLower(track.artist) + " " +
-                              AsciiLower(track.title) + " " +
-                              AsciiLower(BasenameNoExt(track.path));
+            std::string hay = AsciiLower(t.artist) + " " +
+                              AsciiLower(t.title) + " " +
+                              AsciiLower(BasenameNoExt(t.path));
             if (hay.find(kw) == std::string::npos) {
                 continue;
             }
         }
-        out.push_back(track);
+        out.push_back(static_cast<uint16_t>(i));
         if (limit > 0 && static_cast<int>(out.size()) >= limit) {
             break;
         }
     }
-    return out;
 }
 
 std::string SdMusicLibrary::statusText() {
     // 曲库为空（开机时没插卡、或换过卡）就现扫一次
-    if (tracks_.empty()) {
+    if (count_ == 0) {
         std::string err;
         if (!rescan(err)) {
             return err;
         }
     }
     char buf[128];
-    snprintf(buf, sizeof(buf), "TF 卡已索引 %d 首，目录 %s",
-             count(), scanned_dir_.c_str());
+    snprintf(buf, sizeof(buf), "TF 卡已索引 %d 首，目录 %s", count(), scanned_dir_.c_str());
     return std::string(buf);
 }
+
+

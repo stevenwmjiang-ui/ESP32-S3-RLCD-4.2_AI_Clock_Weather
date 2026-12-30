@@ -654,17 +654,18 @@ private:
                     return status;
                 }
                 std::string out = status + "。曲目：";
-                int shown = 0;
-                for (const auto& t : lib.tracks()) {
-                    if (shown >= 10) {
-                        out += " …";
-                        break;
-                    }
-                    if (shown > 0) {
+                const int total = lib.count();
+                const int shown_max = (total < 10) ? total : 10;
+                for (int i = 0; i < shown_max; ++i) {
+                    const SdTrack& t = lib.at(i);
+                    if (i > 0) {
                         out += "；";
                     }
-                    out += t.artist.empty() ? t.title : (t.artist + " - " + t.title);
-                    ++shown;
+                    out += (t.artist[0] != '\0') ? (std::string(t.artist) + " - " + t.title)
+                                                 : std::string(t.title);
+                }
+                if (lib.count() > shown_max) {
+                    out += " …";
                 }
                 return out;
             });
@@ -691,8 +692,9 @@ private:
                     return err;
                 }
 
-                auto found = lib.search(keyword, limit);
-                if (found.empty()) {
+                std::vector<uint16_t> hits;
+                lib.search(keyword, limit, hits);
+                if (hits.empty()) {
                     char msg[192];
                     snprintf(msg, sizeof(msg), "TF 卡里没有匹配「%s」的曲目（卡上一共 %d 首）",
                              keyword.c_str(), lib.count());
@@ -700,7 +702,8 @@ private:
                 }
 
                 std::vector<Application::MusicTrack> tracks;
-                for (const auto& t : found) {
+                for (uint16_t idx : hits) {
+                    const SdTrack& t = lib.at(idx);
                     Application::MusicTrack mt;
                     mt.url = t.path;   // 以 '/' 开头 → 播放任务走本地文件源
                     mt.title = t.title;
