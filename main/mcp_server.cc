@@ -65,8 +65,11 @@ void McpServer::AddCommonTools() {
         });
 
     AddTool("self.music.play_url",
-        "Play music directly from a URL on device side. Supports MP3 stream playback and can be interrupted "
-        "by the `self.music.stop` tool. If Pomodoro white noise is playing it will be stopped automatically "
+        "Play ONE track on the device from a direct MP3 URL that YOU provide. "
+        "IMPORTANT: the device has NO music search of its own — you must find a reachable direct URL "
+        "(https, no login, no Referer/anti-leech check, MP3 format) yourself first. "
+        "Prefer self.music.playlist when you have more than one candidate, so the user can skip tracks. "
+        "Can be interrupted by self.music.stop; if Pomodoro white noise is playing it is stopped automatically "
         "because only one external audio source can own the speaker. "
         "Pass lyric_url so the device can fetch lyrics automatically; fallback to lyric text if provided.",
         PropertyList({
@@ -79,7 +82,13 @@ void McpServer::AddCommonTools() {
         [](const PropertyList& properties) -> ReturnValue {
             auto& app = Application::GetInstance();
             std::string url = properties["url"].value<std::string>();
-
+            if (url.empty()) {
+                return std::string("url 为空，无法播放");
+            }
+            // 同一首正在播时不要重开：重开会中断音频，模型也常因此误判成"播放失败"
+            if (app.IsMusicPlaying() && app.GetCurrentMusicUrl() == url) {
+                return std::string("这首歌已经在播放中了，不需要重复调用");
+            }
             bool ok = app.PlayMusicFromUrl(
                 url,
                 properties["title"].value<std::string>(),
@@ -87,7 +96,9 @@ void McpServer::AddCommonTools() {
                 properties["lyric"].value<std::string>(),
                 properties["lyric_url"].value<std::string>());
             if (!ok) {
-                throw std::runtime_error("音乐播放失败：请检查 URL 或网络状态");
+                throw std::runtime_error("无法开始播放：可能是同一首 15 秒内刚播过、URL 不可访问，"
+                                         "或音频输出被占用。请换一个直链或换一首，"
+                                         "实在没有可用直链就直接告诉用户，不要反复重试");
             }
             return std::string("已开始播放音乐");
         });
@@ -107,15 +118,25 @@ void McpServer::AddCommonTools() {
             return std::string("已停止音乐播放");
         });
 
+    // ===== 设备端自带搜索：默认不注册 =====
+    //
+    // P2 里我加的 self.music.search 走 Internet Archive，但实测（2026-12-30，本机所在国内网络）：
+    //   archive.org DNS 被污染（解析到 31.13.87.34 / 162.125.80.3）、443 connection refused，
+    //   Jamendo 音频主机与 SomaFM 流媒体主机同样不可达，FMA 的 API 已下线。
+    // 也就是说这个工具永远返回"没找到可播放的音乐"。
+    //
+    // 更糟的是它的描述里写着"你自己搜不到时用这个 / 用户说'播放点音乐、随便来一首'时用这个"，
+    // 于是模型一遇到点播类请求就优先调它，把本来可用的
+    // self.music.playlist / self.music.play_url 这条路绕开了 ——
+    // 这正是真机上"说张学友、说随便来点音乐都搜不到，而轻音乐能播"的原因。
+    //
+    // 方案 A 定的是"云端负责搜索、设备负责播放"，所以这里默认不注册；
+    // 等 B1/B2 选定国内可达的后端后，用 -DMUSIC_ENABLE_DEVICE_SEARCH 打开即可。
+#ifdef MUSIC_ENABLE_DEVICE_SEARCH
     AddTool("self.music.search",
-        "Search free / Creative-Commons licensed music on Internet Archive directly from the device and start "
-        "playing it. Non-blocking: it returns immediately and playback begins a few seconds later.\n"
-        "USE THIS as a fallback whenever your own music search finds nothing, or when the user just says "
-        "'播放点音乐 / 随便来一首 / 换个口味'.\n"
-        "Args:\n"
-        "  `keyword`: artist, genre or mood. English works best on this source, e.g. 'jazz', 'lofi hip hop', "
-        "'classical piano', 'chopin', 'deep house'.\n"
-        "  `candidates`: how many items to inspect, 1-8 (default 6).",
+        "Search free / Creative-Commons licensed music on the configured backend and start playing it. "
+        "Non-blocking: returns immediately, playback begins a few seconds later. "
+        "Args: keyword (artist/genre/mood), candidates 1-8.",
         PropertyList({
             Property("keyword", kPropertyTypeString),
             Property("candidates", kPropertyTypeInteger, 6, 1, 8)
@@ -130,6 +151,7 @@ void McpServer::AddCommonTools() {
             return std::string("已开始搜索，找到后会立刻播放；播完会自动接下一首，"
                                "可用 self.music.next 切歌、self.music.stop 停止");
         });
+#endif
 
     AddTool("self.music.next",
         "Skip to the next track in the current playback queue. "
@@ -157,15 +179,16 @@ void McpServer::AddCommonTools() {
         });
 
     AddTool("self.music.playlist",
-        "Queue several tracks at once on the device and start playing one of them. The device auto-advances when "
-        "a track finishes, and self.music.next / self.music.prev work on this queue.\n"
-        "PREFER THIS over self.music.play_url whenever you have more than one candidate, so the user can skip "
-        "tracks without asking you again.\n"
+        "THE MAIN WAY TO PLAY MUSIC ON THIS DEVICE: you search, then hand the device a list of direct MP3 URLs. "
+        "The device cannot search music by itself, so use this tool as soon as you have 2 or more candidates — "
+        "the device plays them in order and self.music.next / self.music.prev work on this queue.\n"
         "Args:\n"
         "  `tracks`: a JSON array string with up to 8 items, e.g. "
         "[{\"url\":\"https://host/a.mp3\",\"title\":\"晴天\",\"artist\":\"周杰伦\"},"
         "{\"url\":\"https://host/b.mp3\",\"title\":\"稻香\",\"artist\":\"周杰伦\"}]\n"
-        "  `start_index`: which item to play first (0-based, default 0).",
+        "  `start_index`: which item to play first (0-based, default 0).\n"
+        "Every url must be a reachable https direct link (MP3, no login, no Referer check). "
+        "If you have no playable url, say so to the user instead of inventing one.",
         PropertyList({
             Property("tracks", kPropertyTypeString),
             Property("start_index", kPropertyTypeInteger, 0, 0, 7)
@@ -673,6 +696,10 @@ void McpServer::DoToolCall(int id, const std::string& tool_name, const cJSON* to
                                      return tool->name() == tool_name; 
                                  });
     
+    // 打印云端实际调用了哪个工具：排查"模型选错工具"这类问题的关键线索
+    // （以前点播被引到设备端搜索时，日志里只会看到"没找到可播放的音乐"，看不出是谁发起的）
+    ESP_LOGI(TAG, "tools/call: %s", tool_name.c_str());
+
     if (tool_iter == tools_.end()) {
         ESP_LOGE(TAG, "tools/call: Unknown tool: %s", tool_name.c_str());
         ReplyError(id, "Unknown tool: " + tool_name);
