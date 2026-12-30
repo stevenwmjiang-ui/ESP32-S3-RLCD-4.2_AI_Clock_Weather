@@ -1543,12 +1543,13 @@ bool Application::PlayMusicFromUrlInternal(const std::string& url, const std::st
     audio_service_.ResetDecoder();
     audio_service_.SetExternalPlaybackActive(true);
 
-    // 在线音乐走 HTTP 流，不经过 AudioChannel，WiFi 不会自动切高性能，
-    // 这里手动关闭省电，避免 MODEM 休眠导致下载卡顿。
-    // 本地 SD 卡文件不需要网络，保持原有省电档位（否则白耗电）。
-    if (!IsLocalMusicPath(url)) {
-        Board::GetInstance().SetPowerSaveLevel(PowerSaveLevel::PERFORMANCE);
-    }
+    // 播放期间必须把 WiFi 拉到高性能档（PS_NONE），本地文件也一样！
+    // 之前我以为"本地文件不需要网络"就跳过这一步，结果真机验证：
+    // 本地播放时 WiFi 停在 MAX_MODEM 省电档，唤醒词在 56 秒内一次都没触发，
+    // 完全无法语音控制；而在线音乐因为设了 PERFORMANCE 一切正常。
+    // 原因是 modem 省电窗口会周期性打断 PSRAM/flash 访问，esp-sr 的唤醒推理
+    // 恰好依赖这些内存，导致音频帧被丢弃。所以这里不再区分来源。
+    Board::GetInstance().SetPowerSaveLevel(PowerSaveLevel::PERFORMANCE);
 
     {
         std::lock_guard<std::mutex> lock(music_playback_mutex_);
@@ -1784,8 +1785,8 @@ void Application::MusicPlaybackTask(std::string url, std::string title, std::str
             codec->EnableOutput(true);
         }
 
-        in_buf = static_cast<uint8_t*>(heap_caps_malloc(kReadBufSize, MALLOC_CAP_8BIT));
-        out_buf = static_cast<uint8_t*>(heap_caps_malloc(out_buf_size, MALLOC_CAP_8BIT));
+        in_buf = static_cast<uint8_t*>(heap_caps_malloc(kReadBufSize, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+        out_buf = static_cast<uint8_t*>(heap_caps_malloc(out_buf_size, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
         if (in_buf == nullptr || out_buf == nullptr) {
             ESP_LOGE(TAG, "内存不足，无法播放音乐");
             playback_failed = true;

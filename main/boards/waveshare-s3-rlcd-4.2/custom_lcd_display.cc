@@ -753,6 +753,18 @@ void CustomLcdDisplay::SetMusicLyric(const char* lyric) {
         if (!music_overlay_) {
             return;
         }
+        // ⚠️ 启动序列里 SetMusicInfo(...) 之后紧跟一次 SetMusicLyric("")
+        // （见 application.cc PlayMusicFromUrlInternal 的 Schedule 块）。
+        // 若在这里直接退出覆盖层，刚显示的歌名 10ms 后就被冲掉
+        // —— 真机日志表现为「音乐覆盖层开启」紧接「音乐覆盖层退出」。
+        // 所以只有"确实没在播了"才退出，否则只清歌词区。
+        if (Application::GetInstance().IsMusicPlaying()) {
+            if (music_chat_status_label_ != nullptr) {
+                lv_label_set_long_mode(music_chat_status_label_, LV_LABEL_LONG_WRAP);
+                lv_label_set_text(music_chat_status_label_, "歌词加载中…");
+            }
+            return;
+        }
         music_overlay_ = false;
         if (music_state_label_ != nullptr && !device_state_text_.empty()) {
             lv_label_set_text(music_state_label_, device_state_text_.c_str());
