@@ -84,6 +84,14 @@ private:
     lv_obj_t *music_state_label_ = nullptr;   // 对话页：顶部居中的设备状态文字（聆听中.../说话中...）
     lv_obj_t *music_chat_scroll_ = nullptr;   // 对话页：正文滚动容器（长文本底部不被裁切）
 
+    // ===== 音乐覆盖层（U1：没有独立音乐页，借用对话页显示歌名与歌词）=====
+    // 当前固件的 music_page_ 已被改造成对话页，SetMusicInfo/SetMusicLyric 若继续
+    // 写 music_title_label_/music_lyric_label_ 这些不存在的控件，播放时就只有声音
+    // 没有任何界面反馈。这里把歌名压进顶栏状态位、歌词放进正文区，播放结束还原。
+    bool music_overlay_ = false;        // true = 对话页正在显示音乐信息而非聊天内容
+    std::string music_caption_;         // "♪ 歌名 - 歌手"
+    std::string device_state_text_;     // 设备状态文案，覆盖层退出时用于还原顶栏
+
     // ===== 番茄钟 UI 组件 =====
     lv_obj_t *pomo_state_label_ = nullptr;       // 状态文字（"专注中"/"休息中"/"已暂停"）
     lv_obj_t *pomo_countdown_label_ = nullptr;   // 大号倒计时 "25:00"
@@ -200,6 +208,10 @@ public:
     // 长按 KEY：把系统信息写到对话页正文区，并在 kSystemInfoHoldMs 后自动返回待机页。
     // 要求调用方已完成数据采集，这里只负责上屏（内部自行加锁）。
     void ShowSystemInfoText(const char* text);
+
+    // 对话页顶栏状态文字的唯一写入口（聆听中.../说话中.../待命）。
+    // 音乐覆盖层生效时只暂存不写 label，退出覆盖层后自动还原。
+    void SetDeviceStateText(const char* text);
     
     // 省电模式：记录用户活动，唤醒省电模式
     void NotifyUserActivity();

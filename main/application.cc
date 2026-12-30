@@ -39,6 +39,10 @@ struct MusicPlaybackTaskArgs {
 Application::Application() {
     event_group_ = xEventGroupCreate();
 
+    // 音乐这一路由本类自己管理，构造时就注册停止回调，
+    // 这样反向抢占（番茄钟要播白噪音）时也能把音乐停掉。
+    RegisterExternalAudioStop(ExternalAudio::kMusic, [this]() { StopMusicPlayback(); });
+
 #if CONFIG_USE_DEVICE_AEC && CONFIG_USE_SERVER_AEC
 #error "CONFIG_USE_DEVICE_AEC and CONFIG_USE_SERVER_AEC cannot be enabled at the same time"
 #elif CONFIG_USE_DEVICE_AEC
@@ -1115,6 +1119,44 @@ void Application::PlaySound(const std::string_view& sound) {
     audio_service_.PlaySound(sound);
 }
 
+// ===== 外部音频源仲裁 =====
+
+void Application::RegisterExternalAudioStop(ExternalAudio src, std::function<void()> stop_handler) {
+    int idx = static_cast<int>(src);
+    if (idx <= 0 || idx >= static_cast<int>(sizeof(external_audio_stop_) / sizeof(external_audio_stop_[0]))) {
+        ESP_LOGW(TAG, "RegisterExternalAudioStop: 非法音频源 %d", idx);
+        return;
+    }
+    external_audio_stop_[idx] = std::move(stop_handler);
+}
+
+bool Application::ClaimExternalAudio(ExternalAudio src) {
+    int idx = static_cast<int>(src);
+    int cur = active_external_audio_.load();
+    if (cur == idx) {
+        return true;   // 已经是自己
+    }
+    if (cur != static_cast<int>(ExternalAudio::kNone)) {
+        const auto& handler = external_audio_stop_[cur];
+        if (handler) {
+            ESP_LOGI(TAG, "外部音频让位：源 %d -> %d", cur, idx);
+            handler();
+        }
+        // 停止回调必须把 active 释放掉，否则拒绝新源启动，避免两路同时写 codec
+        if (active_external_audio_.load() == cur) {
+            ESP_LOGW(TAG, "外部音频源 %d 未能让位，拒绝启动 %d", cur, idx);
+            return false;
+        }
+    }
+    active_external_audio_.store(idx);
+    return true;
+}
+
+void Application::ReleaseExternalAudio(ExternalAudio src) {
+    int expect = static_cast<int>(src);
+    active_external_audio_.compare_exchange_strong(expect, static_cast<int>(ExternalAudio::kNone));
+}
+
 bool Application::PlayMusicFromUrl(const std::string& url, const std::string& title, const std::string& artist,
                                    const std::string& lyric, const std::string& lyric_url) {
     if (url.empty()) {
@@ -1137,6 +1179,13 @@ bool Application::PlayMusicFromUrl(const std::string& url, const std::string& ti
 
     // 先停止旧播放，避免多个任务同时争用音频输出。
     StopMusicPlayback(false);
+
+    // 抢占外部音频输出：若番茄钟白噪音正在播，会先把它停掉；
+    // 对方让位失败就放弃本次播放，避免两路同时写 codec 出现爆音/断续。
+    if (!ClaimExternalAudio(ExternalAudio::kMusic)) {
+        ESP_LOGW(TAG, "外部音频输出被占用，音乐启动已取消");
+        return false;
+    }
 
     // 音乐播放前先退出当前语音会话，避免服务端音频与本地音乐混播。
     if (GetDeviceState() == kDeviceStateSpeaking) {
@@ -1577,6 +1626,8 @@ void Application::MusicPlaybackTask(std::string url, std::string title, std::str
         http->Close();
     }
     audio_service_.SetExternalPlaybackActive(false);
+    // 释放外部音频占用（音乐任务已不再写 codec）
+    ReleaseExternalAudio(ExternalAudio::kMusic);
 
     bool stopped_by_user = stop_music_playback_.load();
     {
@@ -1653,6 +1704,10 @@ void Application::StopMusicPlayback(bool clear_lyric) {
         std::lock_guard<std::mutex> lock(music_playback_mutex_);
         handle = music_playback_task_handle_;
     }
+
+    // 任务已退出，确保外部音频占用被释放（正常路径由 MusicPlaybackTask 自己释放，
+    // 这里是防任务创建失败/异常提前返回时把仲裁状态卡死）
+    ReleaseExternalAudio(ExternalAudio::kMusic);
 
     if (clear_lyric) {
         Schedule([this]() {

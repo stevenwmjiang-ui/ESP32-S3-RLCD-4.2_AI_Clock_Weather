@@ -526,9 +526,10 @@ void CustomLcdDisplay::DataUpdateTask(void *arg) {
                 // 对话页顶栏状态文字（UI 02 中 "Listening..." 的位置）。
                 // 关键：这里不能再写 music_chat_status_label_ —— 那是正文标签，
                 // 被状态短文案覆盖就会出现“正文里混进 聆听中... / 句首出现异常字符”。
-                if (self->music_state_label_) {
+                // 统一走 SetDeviceStateText()：音乐覆盖层生效时它只暂存，退出后还原。
+                {
                     const char* state_text = (strlen(status_text) > 0) ? status_text : emotion_text;
-                    lv_label_set_text(self->music_state_label_, state_text);
+                    self->SetDeviceStateText(state_text);
                 }
                 if (!pomo_running && ds != kDeviceStateSpeaking && ds != kDeviceStateWifiConfiguring &&
                     ds != kDeviceStateActivating && self->pomo_chat_status_label_ && strlen(status_text) > 0) {

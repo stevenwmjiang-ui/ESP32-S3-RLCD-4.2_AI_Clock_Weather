@@ -123,6 +123,34 @@ public:
     std::string GetCurrentMusicUrl() const { std::lock_guard<std::mutex> lock(const_cast<std::mutex&>(music_playback_mutex_)); return current_music_url_; }
     void UpdateMusicLyric(const std::string& lyric);
     AudioService& GetAudioService() { return audio_service_; }
+
+    /**
+     * ===== 外部音频源仲裁 =====
+     *
+     * 在线音乐（MusicPlaybackTask）与番茄钟白噪音（WhiteNoiseTask）都绕过
+     * AudioService，直接 codec->OutputData() 写 I2S。两路同时跑会互相抢输出，
+     * 表现为声音断续/一路被静默吞掉（历史上出现过 "fix: 播放音频冲突"）。
+     *
+     * 这里保证「同一时刻只有一路外部音频」：
+     *   1. 板级在构造时为自己的源注册停止回调 RegisterExternalAudioStop()；
+     *   2. 源启动前 ClaimExternalAudio()，内部先调用其它源的停止回调；
+     *      若对方没能及时让位则返回 false，调用方应放弃启动这一路；
+     *   3. 源结束时 ReleaseExternalAudio()。
+     *
+     * 注意：Claim 内部会同步等待对方任务退出（百毫秒级），
+     * 因此不要在持有 DisplayLock 或音频回调上下文里调用。
+     */
+    enum class ExternalAudio : uint8_t {
+        kNone = 0,
+        kMusic,        // 在线音乐（本类内部使用）
+        kWhiteNoise,   // 番茄钟白噪音（板级使用）
+    };
+    void RegisterExternalAudioStop(ExternalAudio src, std::function<void()> stop_handler);
+    bool ClaimExternalAudio(ExternalAudio src);
+    void ReleaseExternalAudio(ExternalAudio src);
+    bool IsExternalAudioActive(ExternalAudio src) const {
+        return active_external_audio_.load() == static_cast<int>(src);
+    }
     
     /**
      * Reset protocol resources (thread-safe)
@@ -161,6 +189,10 @@ private:
     std::string last_played_url_;               // 上一次播放的 URL（防重播用）
     int64_t last_play_finished_ms_ = 0;         // 上一次播放结束的时间戳（毫秒）
     std::mutex music_playback_mutex_;
+
+    // 外部音频仲裁：下标 = (int)ExternalAudio，0（kNone）不使用
+    std::function<void()> external_audio_stop_[3];
+    std::atomic<int> active_external_audio_{0};
 
     int clock_ticks_ = 0;
     TaskHandle_t activation_task_handle_ = nullptr;

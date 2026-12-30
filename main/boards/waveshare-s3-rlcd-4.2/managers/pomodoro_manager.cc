@@ -34,12 +34,16 @@ bool PomodoroManager::start(int minutes, bool white_noise) {
     // 启动倒计时主任务
     xTaskCreatePinnedToCore(PomodoroTask, "pomodoro_task", 4 * 1024, this, 2, &pomodoro_task_handle_, 0);
 
-    // 启动白噪音播放
+    // 启动白噪音播放（先抢占外部音频输出：在线音乐在播时会被停掉）
     if (white_noise && SdcardManager::getInstance().isMounted()) {
         auto files = scanWhiteNoiseFiles();
         if (!files.empty()) {
-            // 白噪音任务用较低优先级，避免影响 UI 与语音主流程
-            xTaskCreatePinnedToCore(WhiteNoiseTask, "white_noise", 8 * 1024, this, 1, &noise_task_handle_, 0);
+            if (!Application::GetInstance().ClaimExternalAudio(Application::ExternalAudio::kWhiteNoise)) {
+                ESP_LOGW(TAG, "外部音频输出被占用，本次跳过白噪音");
+            } else {
+                // 白噪音任务用较低优先级，避免影响 UI 与语音主流程
+                xTaskCreatePinnedToCore(WhiteNoiseTask, "white_noise", 8 * 1024, this, 1, &noise_task_handle_, 0);
+            }
         } else {
             ESP_LOGW(TAG, "SD 卡 %s 目录下没有找到 MP3 文件，跳过白噪音", WHITE_NOISE_DIR);
         }
@@ -83,8 +87,12 @@ void PomodoroManager::togglePause() {
             noise_stop_requested_.store(false);
             auto files = scanWhiteNoiseFiles();
             if (!files.empty() && noise_task_handle_ == nullptr) {
-                // 白噪音任务用较低优先级，避免影响 UI 与语音主流程
-                xTaskCreatePinnedToCore(WhiteNoiseTask, "white_noise", 8 * 1024, this, 1, &noise_task_handle_, 0);
+                if (!Application::GetInstance().ClaimExternalAudio(Application::ExternalAudio::kWhiteNoise)) {
+                    ESP_LOGW(TAG, "外部音频输出被占用，恢复时跳过白噪音");
+                } else {
+                    // 白噪音任务用较低优先级，避免影响 UI 与语音主流程
+                    xTaskCreatePinnedToCore(WhiteNoiseTask, "white_noise", 8 * 1024, this, 1, &noise_task_handle_, 0);
+                }
             }
         }
         ESP_LOGI(TAG, "番茄钟已恢复");
@@ -126,6 +134,8 @@ void PomodoroManager::stopWhiteNoise() {
         vTaskDelay(pdMS_TO_TICKS(100));
         wait_count++;
     }
+    // 兜底释放外部音频占用（正常由 WhiteNoiseTask 自己释放）
+    Application::GetInstance().ReleaseExternalAudio(Application::ExternalAudio::kWhiteNoise);
 }
 
 // ===== 倒计时主任务（纯倒计时，到 0 就结束） =====
@@ -455,6 +465,8 @@ cleanup:
     if (noise_output_enabled && codec->output_enabled()) {
         codec->EnableOutput(false);
     }
+    // 本路不再写 codec，释放外部音频占用
+    Application::GetInstance().ReleaseExternalAudio(Application::ExternalAudio::kWhiteNoise);
 
     self->noise_task_handle_ = nullptr;
     ESP_LOGI(TAG, "白噪音播放任务退出");

@@ -64,7 +64,9 @@ void McpServer::AddCommonTools() {
         });
 
     AddTool("self.music.play_url",
-        "Play music directly from a URL on device side. Supports MP3 stream playback. "
+        "Play music directly from a URL on device side. Supports MP3 stream playback and can be interrupted "
+        "by the `self.music.stop` tool. If Pomodoro white noise is playing it will be stopped automatically "
+        "because only one external audio source can own the speaker. "
         "Pass lyric_url so the device can fetch lyrics automatically; fallback to lyric text if provided.",
         PropertyList({
             Property("url", kPropertyTypeString),
@@ -88,7 +90,21 @@ void McpServer::AddCommonTools() {
             }
             return std::string("已开始播放音乐");
         });
-    
+
+    AddTool("self.music.stop",
+        "Stop the music currently playing on the device and release the audio output. "
+        "Use when the user says '停止播放', '别放了', '关掉音乐', 'stop the music'. "
+        "This does not affect the Pomodoro white noise.",
+        PropertyList(),
+        [](const PropertyList&) -> ReturnValue {
+            auto& app = Application::GetInstance();
+            if (!app.IsMusicPlaying()) {
+                return std::string("当前没有在播放音乐");
+            }
+            app.StopMusicPlayback();
+            return std::string("已停止音乐播放");
+        });
+
     auto backlight = board.GetBacklight();
     if (backlight) {
         AddTool("self.screen.set_brightness",

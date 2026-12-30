@@ -59,6 +59,9 @@ public:
     // 获取格式化的剩余时间 "MM:SS"
     std::string getRemainingTimeStr() const;
 
+    // 停止白噪音播放（公开：供外部音频仲裁的停止回调调用，见 CustomBoard 构造）
+    void stopWhiteNoise();
+
 private:
     PomodoroManager() = default;
     ~PomodoroManager();
@@ -71,9 +74,6 @@ private:
 
     // 白噪音播放任务（从 SD 卡读 MP3 循环播放）
     static void WhiteNoiseTask(void* arg);
-
-    // 停止白噪音播放
-    void stopWhiteNoise();
 
     // 扫描 SD 卡白噪音文件
     std::vector<std::string> scanWhiteNoiseFiles();

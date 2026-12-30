@@ -724,6 +724,13 @@ public:
         InitializeI2c();
         InitializeSensors();  // 在 I2C 初始化后立即初始化传感器
         InitializeSdcard();   // SD 卡初始化（白噪音播放需要）
+
+        // 注册白噪音这一路的"让位"回调：在线音乐开始播放时，
+        // Application 会调用它先停掉白噪音，保证同一时刻只有一路外部音频写 codec。
+        Application::GetInstance().RegisterExternalAudioStop(
+            Application::ExternalAudio::kWhiteNoise,
+            []() { PomodoroManager::getInstance().stopWhiteNoise(); });
+
         InitializeButtons();     
         InitializeTools();
         InitializeLcdDisplay();

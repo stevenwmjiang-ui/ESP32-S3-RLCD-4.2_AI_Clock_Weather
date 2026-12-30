@@ -462,6 +462,15 @@ void CustomLcdDisplay::SetChatMessage(const char* role, const char* content) {
     // 有新消息说明设备正在交互，退出省电模式
     NotifyUserActivity();
 
+    // 双保险：真实对话内容进来时先退出音乐覆盖层，
+    // 正常路径是停音乐时 SetMusicLyric("") 已经退出，这里防止覆盖层残留挡住聊天。
+    if (music_overlay_) {
+        music_overlay_ = false;
+        if (music_state_label_ != nullptr && !device_state_text_.empty()) {
+            lv_label_set_text(music_state_label_, device_state_text_.c_str());
+        }
+    }
+
     // 【核心修复】：单独包裹天气页的 AI 对话控件，防止因为它被隐藏而引发空指针死锁
     if (chat_status_label_ != nullptr) {
         // 停止可能正在运行的滚动动画（系统信息或之前的 AI 滚动）
@@ -694,26 +703,70 @@ void CustomLcdDisplay::CycleDisplayMode() {
     ESP_LOGI(TAG, "页面切换: %s", name);
 }
 
-void CustomLcdDisplay::SetMusicInfo(const char* title, const char* artist) {
-    DisplayLockGuard lock(this);
-    if (music_title_label_ == nullptr || music_artist_label_ == nullptr) {
+// 对话页顶栏状态文字的唯一写入口。
+// 音乐覆盖层生效时只把文案暂存到 device_state_text_，不写 label
+// （顶栏要让位给 "♪ 歌名 - 歌手"）；覆盖层退出时再用暂存值还原，
+// 避免播放期间的状态跳变把歌名冲掉、或播放结束后顶栏停在旧文案。
+void CustomLcdDisplay::SetDeviceStateText(const char* text) {
+    if (text == nullptr) {
         return;
     }
-    lv_label_set_text(music_title_label_, (title && strlen(title) > 0) ? title : "未知歌曲");
-    lv_label_set_text(music_artist_label_, (artist && strlen(artist) > 0) ? artist : "未知歌手");
+    DisplayLockGuard lock(this);
+    device_state_text_ = text;
+    if (music_overlay_ || music_state_label_ == nullptr) {
+        return;
+    }
+    lv_label_set_text(music_state_label_, device_state_text_.c_str());
+}
+
+// ===== 音乐覆盖层（U1）=====
+//
+// 顶栏：♪ 歌名 - 歌手      （复用 music_state_label_，播放结束后还原成状态文字）
+// 正文：上一句 / 当前句 / 下一句（复用 music_chat_status_label_，不污染 chat_history_）
+//
+// 为什么不做进度条：RLCD 一次 label 写入 = 一次全帧 SPI 推送，
+// 逐秒刷新进度会让屏幕在播放期间持续闪烁并抢占 CPU；
+// 播放进度改由语音查询（self.music.* / self.system.info）提供。
+void CustomLcdDisplay::SetMusicInfo(const char* title, const char* artist) {
+    DisplayLockGuard lock(this);
+
+    std::string t = (title && strlen(title) > 0) ? title : "未知歌曲";
+    std::string a = (artist && strlen(artist) > 0) ? artist : "未知歌手";
+    music_caption_ = "\xE2\x99\xAA " + t + " - " + a;   // ♪ (U+266A)
+    music_overlay_ = true;
+
+    if (music_state_label_ != nullptr) {
+        lv_label_set_text(music_state_label_, music_caption_.c_str());
+    }
+    if (music_chat_status_label_ != nullptr) {
+        lv_label_set_long_mode(music_chat_status_label_, LV_LABEL_LONG_WRAP);
+        lv_label_set_text(music_chat_status_label_, "歌词加载中…");
+    }
+    ESP_LOGI(TAG, "音乐覆盖层开启: %s", music_caption_.c_str());
 }
 
 void CustomLcdDisplay::SetMusicLyric(const char* lyric) {
     DisplayLockGuard lock(this);
-    if (music_lyric_label_ == nullptr) {
+
+    // 空歌词 = 播放被停止/自然结束（application.cc 的 StopMusicPlayback 会传 ""）
+    if (lyric == nullptr || lyric[0] == '\0') {
+        if (!music_overlay_) {
+            return;
+        }
+        music_overlay_ = false;
+        if (music_state_label_ != nullptr && !device_state_text_.empty()) {
+            lv_label_set_text(music_state_label_, device_state_text_.c_str());
+        }
+        // 把对话历史重新画回正文区
+        RenderChatHistory(true);
+        ESP_LOGI(TAG, "音乐覆盖层退出");
         return;
     }
 
-    // 歌词格式："上一句\n当前句\n下一句"（由 application.cc 拼接）
-    // 如果没有 \n 分隔符，说明是单行文本（如错误提示），直接显示在当前行
-    std::string text(lyric ? lyric : "");
+    // application.cc 传入格式："上一句\n当前句\n下一句"；
+    // 没有换行说明是单行提示（如"播放失败：…"），直接显示。
+    std::string text(lyric);
     std::string prev_line, curr_line, next_line;
-
     size_t first_nl = text.find('\n');
     if (first_nl != std::string::npos) {
         prev_line = text.substr(0, first_nl);
@@ -725,22 +778,40 @@ void CustomLcdDisplay::SetMusicLyric(const char* lyric) {
             curr_line = text.substr(first_nl + 1);
         }
     } else {
-        // 单行文本（错误提示等），只显示在当前行
         curr_line = text;
     }
 
-    // 更新三个 label
-    if (music_lyric_prev_label_) {
-        lv_label_set_text(music_lyric_prev_label_, prev_line.c_str());
+    // 1-bit 屏没有灰度，用缩进区分主次：当前句顶格，上一句/下一句缩进两格。
+    // 空句直接跳过，避免留下空白行。
+    std::vector<std::string> lines = {
+        prev_line.empty() ? std::string() : "  " + prev_line,
+        curr_line,
+        next_line.empty() ? std::string() : "  " + next_line,
+    };
+    std::string body;
+    for (const auto& ln : lines) {
+        if (ln.empty()) {
+            continue;
+        }
+        if (!body.empty()) {
+            body += "\n";
+        }
+        body += ln;
     }
-    lv_label_set_text(music_lyric_label_, curr_line.c_str());
-    if (music_lyric_next_label_) {
-        lv_label_set_text(music_lyric_next_label_, next_line.c_str());
+
+    if (music_chat_status_label_ != nullptr) {
+        lv_label_set_long_mode(music_chat_status_label_, LV_LABEL_LONG_WRAP);
+        lv_label_set_text(music_chat_status_label_, body.c_str());
     }
 }
 
 void CustomLcdDisplay::SetMusicProgress(uint32_t current_ms, uint32_t total_ms) {
     DisplayLockGuard lock(this);
+    // U1 方案不显示进度条/进度文字（见 SetMusicLyric 上方注释：
+    // 逐秒刷新会让 1-bit 屏持续全帧重绘）。播放任务仍会调用到这里，
+    // 直接返回即可，进度数据保留在 Application 里供 MCP 查询。
+    (void)current_ms;
+    (void)total_ms;
     if (music_progress_bar_ == nullptr || music_progress_label_ == nullptr) {
         return;
     }
