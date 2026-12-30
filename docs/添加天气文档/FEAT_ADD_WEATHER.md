@@ -1,5 +1,10 @@
 # feat/add-weather 分支说明
 
+> ⚠️ **历史存档（2026-12-30）**：本文描述的是早期的 2×2 卡片天气站方案，界面与天气链路均已重构
+> （现为「待机大时钟 / 对话页 / 番茄钟页」三页面 + 端侧 Open-Meteo 天气）。
+> 当前实现请以 [板级实现说明](../../main/boards/waveshare-s3-rlcd-4.2/README.md) 与
+> [产品文档](../../README_zh.md) 为准，本文仅保留作设计演进记录。
+
 ## 目标
 
 将 [MyWeatherStation](../../MyWeatherStation) 项目的天气站 UI 移植到 [xiaozhi-esp32](https://github.com/78/xiaozhi-esp32) 项目中，实现 **天气站 + AI 助手** 的融合方案。

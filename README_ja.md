@@ -1,169 +1,155 @@
-# MCP ベースのチャットボット
+# XiaoZhi AI 天気時計 · Waveshare ESP32-S3-RLCD-4.2
 
-（日本語 | [中文](README_zh.md) | [English](README.md)）
+([中文](README_zh.md) | [English](README.md) | 日本語)
 
-## はじめに
+**Waveshare ESP32-S3-RLCD-4.2** を使ったデスクトップ AI ターミナル。4.2 インチ 400×300 の**反射型単色液晶（RLCD）**、マイク 2 本 + デバイス側エコーキャンセルの音声パス、オフラインウェイクワードを搭載し、「AI 音声アシスタント + 天気時計 + 室内温湿度 + ポモドーロ + メモ」を、**バックライト不要・日光下でも読める**画面にまとめました。
 
-👉 [人間：AIにカメラを装着 vs AI：その場で飼い主が3日間髪を洗っていないことを発見【bilibili】](https://www.bilibili.com/video/BV1bpjgzKEhd/)
+[xiaozhi-esp32](https://github.com/78/xiaozhi-esp32) の製品化フォークで、`waveshare-s3-rlcd-4.2` の 1 機種のみを継続的にメンテナンスしています。上流の機能（Websocket / MQTT+UDP、OPUS ストリーム音声、OTA、クラウド MCP、カスタムウェイクワードとフォント）はそのまま利用できます。
 
-👉 [手作りでAIガールフレンドを作る、初心者入門チュートリアル【bilibili】](https://www.bilibili.com/video/BV1XnmFYLEJN/)
+---
 
-シャオジーAIチャットボットは音声インタラクションの入口として、Qwen / DeepSeekなどの大規模モデルのAI能力を活用し、MCPプロトコルを通じてマルチエンド制御を実現します。
+## 1. 主な機能
 
-<img src="docs/mcp-based-graph.jpg" alt="MCPであらゆるものを制御" width="320">
+| 分野 | 内容 |
+|---|---|
+| AI 音声 | オフラインウェイクワード + BOOT ボタンでプッシュトゥトーク。ASR → LLM → TTS のストリーム、デバイス側 AEC |
+| 表示 | 400×300 1bit RLCD を LVGL 9 で描画。待機 / 会話 / ポモドーロの 3 ページを自動切替 |
+| 天気 | **デバイス側で Open-Meteo に直接アクセス**（API キョー不要、IP 測位不要）。天気と当日の最低~最高気温を表示 |
+| 時刻 | NTP 同期 + PCF85063 RTC で停電時も維持 + 24 時間ごとに校正 + 時刻ジャンプ保護 |
+| 環境 | SHTC3 で室内の温度・湿度を常時表示 |
+| 電池 | ADC サンプリング + EMA フィルタ + 電圧→残量の放物線近似。アイコン段階表示と低電量アラート |
+| メモ | 音声で追加/一覧/完了/消去、NVS に永続化、`HH:MM` のリマインダー（読み上げ + 通知音 + 自動削除） |
+| ポモドーロ | 1〜120 分のカウントダウン、一時停止/再開/停止/状態確認、自動でページ切替 |
+| MCP | デバイス側ツール 13 個（システム情報、天気更新、都市変更、ページ切替、再設定、ポモドーロ、メモ） |
+| 省電力 | 5 分間操作がないと更新間隔を 1 秒 → 5 秒に低速化 |
 
-## バージョンノート
+---
 
-現在のv2バージョンはv1パーティションテーブルと互換性がないため、v1からv2へOTAでアップグレードすることはできません。パーティションテーブルの詳細については、[partitions/v2/README.md](partitions/v2/README.md)をご参照ください。
+## 2. 3 つのページ
 
-v1を実行しているすべてのハードウェアは、ファームウェアを手動で書き込むことでv2にアップグレードできます。
+### 待機ページ（既定）
 
-v1の安定版は1.9.2です。`git checkout v1`でv1に切り替えることができます。v1ブランチは2026年2月まで継続的にメンテナンスされます。
+```
+┌──────────────────────────────────────────────┐
+│ Weather  15~22°C   2026.12.30   [WiFi][電池]85%│ ← トップバー
+│                                              │
+│                    18:07                     │ ← 200px の大時計（唯一の時刻表示）
+│                                              │
+│                 24.5°C  68%                  │ ← 室内温湿度（SHTC3）
+└──────────────────────────────────────────────┘
+```
 
-### 実装済み機能
+トップバーは左から `Weather` 見出し、天気と気温、日付 `YYYY.MM.DD`、WiFi アイコン、電池アイコン、残量パーセント。中央の大時計は 1 分ごとに更新され、余計な小型時計は表示しません。
 
-- Wi-Fi / ML307 Cat.1 4G
-- オフライン音声ウェイクアップ [ESP-SR](https://github.com/espressif/esp-sr)
-- 2種類の通信プロトコルに対応（[Websocket](docs/websocket.md) または MQTT+UDP）
-- OPUSオーディオコーデックを採用
-- ストリーミングASR + LLM + TTSアーキテクチャに基づく音声インタラクション
-- 話者認識、現在話している人を識別 [3D Speaker](https://github.com/modelscope/3D-Speaker)
-- OLED / LCDディスプレイ、表情表示対応
-- バッテリー表示と電源管理
-- 多言語対応（中国語、英語、日本語）
-- ESP32-C3、ESP32-S3、ESP32-P4チッププラットフォーム対応
-- デバイス側MCPによるデバイス制御（音量・明るさ調整、アクション制御など）
-- クラウド側MCPで大規模モデル能力を拡張（スマートホーム制御、PCデスクトップ操作、知識検索、メール送受信など）
-- カスタマイズ可能なウェイクワード、フォント、絵文字、チャット背景、オンラインWeb編集に対応 ([カスタムアセットジェネレーター](https://github.com/78/xiaozhi-assets-generator))
+### 会話ページ
 
-## ハードウェア
+```
+┌──────────────────────────────────────────────┐
+│ [WiFi]      聞いています...      [電池] 85%   │ ← トップバー（状態を中央に）
+│ 私：今日の天気は？                            │
+│ AI：深センは晴れ、15〜22℃、                   │ ← 複数ターンの履歴、約 10 行
+│     室内は 24.5℃、湿度 68% です。            │
+└──────────────────────────────────────────────┘
+```
 
-### ブレッドボード手作り実践
+- 本文エリアは高さ 252px（約 10 行）、行間 5px。小智の**常用漢字 7415 字フルフォント** `font_puhui_16_4` を使うため中国語が欠落しません。
+- **複数ターンの蓄積**：行頭に `私：` / `AI：` / `システム：` を付け、前のメッセージを上書きしません。上限は 24 行 / 1000 バイトで、行単位に切り捨てるため UTF-8 の途中で切れません。
+- **1bit 画面向けの最適化**：RLCD では label への 1 回の書き込み＝フルフレーム SPI 転送です。ストリーム本文はバッファだけ更新し、実際の描画は **700ms** に間隔を空け、余りは 1 秒に 1 行ずつスクロール、新しい内容は自動で最下部へ寄せます。
+- **英語の整形**：サーバー由来の `Yes,I can hear you clearly!Let's...` を `Yes, I can hear you clearly! Let's ...` に正規化（句読点後に空白、連続空白の畳み込み、単語単位の折返し）。
 
-Feishuドキュメントチュートリアルをご覧ください：
+### ポモドーロページ
 
-👉 [「シャオジーAIチャットボット百科事典」](https://ccnphfhqs21z.feishu.cn/wiki/F5krwD16viZoF0kKkvDcrZNYnhb?from=from_copylink)
+大カウントダウン + 進捗バー + 状態テキスト + AI ステータスカード（絵文字は本页に残しています）。
 
-ブレッドボードのデモ：
+---
 
-![ブレッドボードデモ](docs/v1/wiring2.jpg)
+## 3. ボタンと自動ページ切替
 
-### 70種類以上のオープンソースハードウェアに対応（一部のみ表示）
+| ボタン | 操作 | 機能 |
+|---|---|---|
+| **BOOT**（GPIO0） | 短押し | 会話の開始 / 停止 |
+| | 短押し（起動直後） | Wi-Fi 設定モードへ |
+| **KEY**（GPIO18） | 短押し | 待機 → 会話 → ポモドーロ を巡回 |
+| | ダブルクリック | 即時更新：NTP + 天気取得要求 + 再描画 |
+| | 長押し | システム情報を出力（現状はシリアルログのみ） |
 
-- <a href="https://oshwhub.com/li-chuang-kai-fa-ban/li-chuang-shi-zhan-pai-esp32-s3-kai-fa-ban" target="_blank" title="立創・実戦派 ESP32-S3 開発ボード">立創・実戦派 ESP32-S3 開発ボード</a>
-- <a href="https://github.com/espressif/esp-box" target="_blank" title="楽鑫 ESP32-S3-BOX3">楽鑫 ESP32-S3-BOX3</a>
-- <a href="https://docs.m5stack.com/zh_CN/core/CoreS3" target="_blank" title="M5Stack CoreS3">M5Stack CoreS3</a>
-- <a href="https://docs.m5stack.com/en/atom/Atomic%20Echo%20Base" target="_blank" title="AtomS3R + Echo Base">M5Stack AtomS3R + Echo Base</a>
-- <a href="https://gf.bilibili.com/item/detail/1108782064" target="_blank" title="マジックボタン2.4">マジックボタン2.4</a>
-- <a href="https://www.waveshare.net/shop/ESP32-S3-Touch-AMOLED-1.8.htm" target="_blank" title="微雪電子 ESP32-S3-Touch-AMOLED-1.8">微雪電子 ESP32-S3-Touch-AMOLED-1.8</a>
-- <a href="https://github.com/Xinyuan-LilyGO/T-Circle-S3" target="_blank" title="LILYGO T-Circle-S3">LILYGO T-Circle-S3</a>
-- <a href="https://oshwhub.com/tenclass01/xmini_c3" target="_blank" title="エビ兄さん Mini C3">エビ兄さん Mini C3</a>
-- <a href="https://oshwhub.com/movecall/cuican-ai-pendant-lights-up-y" target="_blank" title="Movecall CuiCan ESP32S3">CuiCan AIペンダント</a>
-- <a href="https://github.com/WMnologo/xingzhi-ai" target="_blank" title="無名科技Nologo-星智-1.54">無名科技Nologo-星智-1.54TFT</a>
-- <a href="https://www.seeedstudio.com/SenseCAP-Watcher-W1-A-p-5979.html" target="_blank" title="SenseCAP Watcher">SenseCAP Watcher</a>
-- <a href="https://www.bilibili.com/video/BV1BHJtz6E2S/" target="_blank" title="ESP-HI 超低コストロボット犬">ESP-HI 超低コストロボット犬</a>
+自動切替の規則：`接続中 / 聞いています / 話しています`、および `設定中 / 有効化 / 致命的エラー` に入ると会話ページへ、`アイドル` に戻ると待機ページへ切替。ポモドーロ実行中や音楽再生中はページを奪わず、手動で切替めた場合は「自動で待機へ戻る」予定を取り消します。
 
-<div style="display: flex; justify-content: space-between;">
-  <a href="docs/v1/lichuang-s3.jpg" target="_blank" title="立創・実戦派 ESP32-S3 開発ボード">
-    <img src="docs/v1/lichuang-s3.jpg" width="240" />
-  </a>
-  <a href="docs/v1/espbox3.jpg" target="_blank" title="楽鑫 ESP32-S3-BOX3">
-    <img src="docs/v1/espbox3.jpg" width="240" />
-  </a>
-  <a href="docs/v1/m5cores3.jpg" target="_blank" title="M5Stack CoreS3">
-    <img src="docs/v1/m5cores3.jpg" width="240" />
-  </a>
-  <a href="docs/v1/atoms3r.jpg" target="_blank" title="AtomS3R + Echo Base">
-    <img src="docs/v1/atoms3r.jpg" width="240" />
-  </a>
-  <a href="docs/v1/magiclick.jpg" target="_blank" title="マジックボタン2.4">
-    <img src="docs/v1/magiclick.jpg" width="240" />
-  </a>
-  <a href="docs/v1/waveshare.jpg" target="_blank" title="微雪電子 ESP32-S3-Touch-AMOLED-1.8">
-    <img src="docs/v1/waveshare.jpg" width="240" />
-  </a>
-  <a href="docs/v1/lilygo-t-circle-s3.jpg" target="_blank" title="LILYGO T-Circle-S3">
-    <img src="docs/v1/lilygo-t-circle-s3.jpg" width="240" />
-  </a>
-  <a href="docs/v1/xmini-c3.jpg" target="_blank" title="エビ兄さん Mini C3">
-    <img src="docs/v1/xmini-c3.jpg" width="240" />
-  </a>
-  <a href="docs/v1/movecall-cuican-esp32s3.jpg" target="_blank" title="CuiCan">
-    <img src="docs/v1/movecall-cuican-esp32s3.jpg" width="240" />
-  </a>
-  <a href="docs/v1/wmnologo_xingzhi_1.54.jpg" target="_blank" title="無名科技Nologo-星智-1.54">
-    <img src="docs/v1/wmnologo_xingzhi_1.54.jpg" width="240" />
-  </a>
-  <a href="docs/v1/sensecap_watcher.jpg" target="_blank" title="SenseCAP Watcher">
-    <img src="docs/v1/sensecap_watcher.jpg" width="240" />
-  </a>
-  <a href="docs/v1/esp-hi.jpg" target="_blank" title="ESP-HI 超低コストロボット犬">
-    <img src="docs/v1/esp-hi.jpg" width="240" />
-  </a>
-</div>
+---
 
-## ソフトウェア
+## 4. デバイス側天気（Open-Meteo）
 
-### ファームウェア書き込み
+| 項目 | 内容 |
+|---|---|
+| データ源 | `api.open-meteo.com`（API キー不要、非圧縮 JSON、HTTPS 1 回、zlib 不要） |
+| 測位 | **緯度経度のみ**で使用。都市名は UI とログ用のラベルです |
+| 既定 | 深圳 `22.5431, 114.0579`（`main/boards/waveshare-s3-rlcd-4.2/config.h`） |
+| 自動更新 | `WEATHER_REFRESH_MIN` 分ごと（既定 30 分） |
+| 実行时机 | 「連続アイドル 5 秒以上」の窓でのみリクエスト、失敗時は指数バックオフ。音声パスと競合しません |
+| 表示 | 当日の**最低~最高**気温（例 `15~22°C`）。URL に `timezone` を付け UTC 日跨ぎを回避 |
+| 都市変更 | 「天気の都市を北京に」→ `self.weather.location`、NVS に保存され再起動後も有効 |
+| 外部書込 | `self.weather.update` でクラウド MCP からの書込みも可能 |
 
-初心者の方は、まず開発環境を構築せずに書き込み可能なファームウェアを使用することをおすすめします。
+## 5. 時刻・電池・省電力
 
-ファームウェアはデフォルトで公式 [xiaozhi.me](https://xiaozhi.me) サーバーに接続します。個人ユーザーはアカウント登録でQwenリアルタイムモデルを無料で利用できます。
+- **NTP**：既定 `ntp.aliyun.com`。最大 5 回リトライ後は RTC 時刻で運用。
+- **RTC**：PCF85063 が停電時も維持し、NTP 成功後に書き戻し。24 時間ごとに校正。
+- **タイムゾーン**：`TIMEZONE_STRING`（既定 `CST-8`）。`tm_isdst` を明示的に 0 にし、未初期化値が `mktime()` へ渡るのを防いでいます。
+- **電池**：ADC1_CH3（GPIO4）を 10 回平均 + EMA（α=0.1）+ 放物線近似。アイコンは `<20%` 空 / `20~59%` 半分 / `≥60%` 満。20% 未満で低電量ポップアップと通知音、25% 以上で非表示。
+- **省電力**：5 分間操作がないと更新を 1 秒 → 5 秒に。操作や状態変化で即時復帰。
 
-👉 [初心者向けファームウェア書き込みガイド](https://ccnphfhqs21z.feishu.cn/wiki/Zpz4wXBtdimBrLk25WdcXzxcnNS)
+## 6. メモとポモドーロ
 
-### 開発環境
+- メモは NVS 名前空間 `memo` に JSON 配列で最大 10 件。リマインダーは厳密な `HH:MM`（24 時間制）のみ作動し、発火後は自動削除。「5 分後」のような相対表現はモデル側が `HH:MM` に変換してから渡します。
+- ポモドーロは 1〜120 分。開始時に自動で該当ページへ切替。
+- **ホワイトノイズは microSD カードが必須**（`/sdcard/white-noise/*.mp3`、SDMMC CLK=GPIO38 / CMD=GPIO21 / D0=GPIO39）。現状の試作機は**カード未挿入**のため、ローカル MP3 再生は「ハードウェア予約・方式未確定」です。
 
-- Cursor または VSCode
-- ESP-IDFプラグインをインストールし、SDKバージョン5.4以上を選択
-- LinuxはWindowsよりも優れており、コンパイルが速く、ドライバの問題も少ない
-- 本プロジェクトはGoogle C++コードスタイルを採用、コード提出時は準拠を確認してください
+## 7. デバイス側 MCP ツール（13 個）
 
-### 開発者ドキュメント
+`self.system.info` / `self.weather.update` / `self.weather.location` / `self.disp.network` / `self.disp.switch` / `self.pomodoro.start` / `self.pomodoro.pause` / `self.pomodoro.status` / `self.pomodoro.stop` / `self.memo.add` / `self.memo.list` / `self.memo.done` / `self.memo.clear`
 
-- [カスタム開発ボードガイド](docs/custom-board.md) - シャオジーAI用のカスタム開発ボード作成方法
-- [MCPプロトコルIoT制御使用法](docs/mcp-usage.md) - MCPプロトコルでIoTデバイスを制御する方法
-- [MCPプロトコルインタラクションフロー](docs/mcp-protocol.md) - デバイス側MCPプロトコルの実装方法
-- [MQTT + UDP ハイブリッド通信プロトコルドキュメント](docs/mqtt-udp.md)
-- [詳細なWebSocket通信プロトコルドキュメント](docs/websocket.md)
+詳細は [MCP 対話フロー](docs/mcp-protocol.md) と [MCP の使い方](docs/mcp-usage.md) を参照してください。
 
-## 大規模モデル設定
+## 8. ハードウェア
 
-すでにシャオジーAIチャットボットデバイスをお持ちで、公式サーバーに接続済みの場合は、[xiaozhi.me](https://xiaozhi.me) コンソールで設定できます。
+| 項目 | 仕様 |
+|---|---|
+| MCU | ESP32-S3-WROOM-1-N16R8（デュアルコア LX7 240MHz、Flash 16MB、PSRAM 8MB） |
+| 表示 | 4.2" RLCD 400×300 1bit、SPI 40MHz、バックライト無し |
+| 表示ピン | MOSI=12 / SCK=11 / DC=5 / CS=40 / RST=41 / TE=6 |
+| オーディオ | ES8311（DAC）+ ES7210（4ch ADC、マイク 2 + エコー参照）+ MAX98357A、24kHz、PA=46 |
+| I2S | MCLK=16 / WS=45 / BCLK=9 / DOUT=8 / DIN=10 |
+| I2C | I2C0 SDA=13 / SCL=14（ES8311, ES7210, SHTC3, PCF85063） |
+| 電源 | USB-C 充電 + リチウム電池、ADC1_CH3（GPIO4）で残量測定（3:1 分圧） |
+| ストレージ | microSD（SDMMC 1bit、`/sdcard`）— **カード未装着** |
+| ボタン | BOOT=GPIO0、KEY=GPIO18 |
 
-👉 [バックエンド操作ビデオチュートリアル（旧インターフェース）](https://www.bilibili.com/video/BV1jUCUY2EKM/)
+## 9. ビルドと書き込み
 
-## 関連オープンソースプロジェクト
+```bash
+source $HOME/esp/v5.5.2/esp-idf/export.sh   # ESP-IDF v5.5.2
+idf.py build                                # -Wall -Wextra -Werror=all で警告ゼロ
+idf.py -p /dev/tty.usbmodemXXXX flash monitor
+```
 
-個人PCでサーバーをデプロイする場合は、以下のオープンソースプロジェクトを参照してください：
+基板ターゲットは `sdkconfig` に固定済み（`CONFIG_BOARD_TYPE_WAVESHARE_S3_RLCD_4_2=y`）。
+Wi-Fi 設定は、起動直後に BOOT を短押し → ホットスポット `Xiaozhi-XXXX` に接続して `http://192.168.4.1` を開くか、**EspBlufi** アプリで Bluetooth 設定します（両者は `menuconfig` で排他）。
 
-- [xinnan-tech/xiaozhi-esp32-server](https://github.com/xinnan-tech/xiaozhi-esp32-server) Pythonサーバー
-- [joey-zhou/xiaozhi-esp32-server-java](https://github.com/joey-zhou/xiaozhi-esp32-server-java) Javaサーバー
-- [AnimeAIChat/xiaozhi-server-go](https://github.com/AnimeAIChat/xiaozhi-server-go) Golangサーバー
-- [hackers365/xiaozhi-esp32-server-golang](https://github.com/hackers365/xiaozhi-esp32-server-golang) Golangサーバー
+## 10. 既知の制限
 
-シャオジー通信プロトコルを利用した他のクライアントプロジェクト：
+| 項目 | 状況 |
+|---|---|
+| ローカル MP3 / ホワイトノイズ | ドライバと再生コードは存在しますがカード未装着で、方式（SD 派 vs ネット派）も未確定。製品機能としては案内していません |
+| 長押しのシステム情報 | シリアルログと音声（`self.system.info`）で取得可。画面のスクロール部は旧レイアウト依存で未接続 |
+| メモの画面表示 | データとリマインダーは動作しますが、待機ページからカードを撤去済み。音声で確認 |
+| 深層スリープ | 未実装（更新間隔の抑制のみ） |
+| 会話ページの絵文字 | 本文を 4 行増やすため撤去。ポモドーロページは表示継続 |
+| 充電状態の検出 | ADC 方式では充放電を区別できず、充電アイコンは出ません |
 
-- [huangjunsen0406/py-xiaozhi](https://github.com/huangjunsen0406/py-xiaozhi) Pythonクライアント
-- [TOM88812/xiaozhi-android-client](https://github.com/TOM88812/xiaozhi-android-client) Androidクライアント
-- [100askTeam/xiaozhi-linux](http://github.com/100askTeam/xiaozhi-linux) 百問科技提供のLinuxクライアント
-- [78/xiaozhi-sf32](https://github.com/78/xiaozhi-sf32) 思澈科技のBluetoothチップファームウェア
-- [QuecPython/solution-xiaozhiAI](https://github.com/QuecPython/solution-xiaozhiAI) 移遠提供のQuecPythonファームウェア
+## 11. ライセンスと謝辞
 
-## プロジェクトについて
+- ファームウェアは [78/xiaozhi-esp32](https://github.com/78/xiaozhi-esp32)（MIT）ベース。
+- ハードウェア資料：[Waveshare ESP32-S3-RLCD-4.2 Wiki](https://www.waveshare.com/wiki/ESP32-S3-RLCD-4.2)。
+- 天気データ：[Open-Meteo](https://open-meteo.com/)（非商用は無料）。
+- AI は既定で [xiaozhi.me](https://xiaozhi.me) に接続し、エージェント・モデル・クラウド MCP を設定できます。
 
-これはエビ兄さんがオープンソースで公開しているESP32プロジェクトで、MITライセンスのもと、誰でも無料で、商用利用も可能です。
-
-このプロジェクトを通じて、AIハードウェア開発を理解し、急速に進化する大規模言語モデルを実際のハードウェアデバイスに応用できるようになることを目指しています。
-
-ご意見やご提案があれば、いつでもIssueを提出するか、[Discord](https://discord.gg/bXqgAfRm) または QQグループ：1011329060 にご参加ください。
-
-## スター履歴
-
-<a href="https://star-history.com/#78/xiaozhi-esp32&Date">
- <picture>
-   <source media="(prefers-color-scheme: dark)" srcset="https://api.star-history.com/svg?repos=78/xiaozhi-esp32&type=Date&theme=dark" />
-   <source media="(prefers-color-scheme: light)" srcset="https://api.star-history.com/svg?repos=78/xiaozhi-esp32&type=Date" />
-   <img alt="Star History Chart" src="https://api.star-history.com/svg?repos=78/xiaozhi-esp32&type=Date" />
- </picture>
-</a> 

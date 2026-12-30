@@ -1,173 +1,231 @@
-# An MCP-based Chatbot
+# XiaoZhi AI Weather Clock · Waveshare ESP32-S3-RLCD-4.2
 
-(English | [中文](README_zh.md) | [日本語](README_ja.md))
+([中文](README_zh.md) | English | [日本語](README_ja.md))
 
-## Introduction
+A desktop AI terminal built on the **Waveshare ESP32-S3-RLCD-4.2**: a 4.2" 400×300 **reflective monochrome LCD (RLCD)**, a dual-microphone voice chain with device-side echo cancellation, and offline wake-word detection. It combines an AI voice assistant, a weather clock, indoor temperature/humidity, a Pomodoro timer and a memo list in a display that needs **no backlight and stays readable in sunlight**.
 
-👉 [Human: Give AI a camera vs AI: Instantly finds out the owner hasn't washed hair for three days【bilibili】](https://www.bilibili.com/video/BV1bpjgzKEhd/)
+This is a product-focused fork of [xiaozhi-esp32](https://github.com/78/xiaozhi-esp32) that maintains a single board target, `waveshare-s3-rlcd-4.2`. All upstream capabilities (Websocket / MQTT+UDP, OPUS streaming audio, OTA, cloud MCP, custom wake words and fonts) are inherited.
 
-👉 [Handcraft your AI girlfriend, beginner's guide【bilibili】](https://www.bilibili.com/video/BV1XnmFYLEJN/)
+---
 
-As a voice interaction entry, the XiaoZhi AI chatbot leverages the AI capabilities of large models like Qwen / DeepSeek, and achieves multi-terminal control via the MCP protocol.
+## 1. Feature overview
 
-<img src="docs/mcp-based-graph.jpg" alt="Control everything via MCP" width="320">
+| Area | Capability |
+|---|---|
+| AI voice | Offline wake word ("ni hao xiao zhi") plus push-to-talk on the BOOT button; streaming ASR → LLM → TTS; device-side AEC |
+| Display | 400×300 1-bit RLCD rendered with LVGL 9; three pages (standby / conversation / Pomodoro) with automatic switching |
+| Weather | **On-device Open-Meteo client** (no API key, no IP geolocation); shows condition plus today's low~high temperature |
+| Time | NTP sync + PCF85063 RTC backup + recalibration every 24 h + time-jump protection |
+| Environment | SHTC3 temperature/humidity sensor, live indoor reading |
+| Battery | ADC sampling + EMA filter + parabolic voltage→percentage curve; icon tiers, low-battery popup and alert sound |
+| Memo | Voice CRUD, persisted in NVS, `HH:MM` reminders (spoken alert + sound + auto-remove) |
+| Pomodoro | 1–120 min countdown, pause/resume/stop/status, auto page switch |
+| MCP | 13 device-side tools: system info, weather refresh, city change, page switch, re-provisioning, Pomodoro, memos |
+| Power | Idle for 5 min drops the refresh rate from 1 s to 5 s |
 
-## Version Notes
+---
 
-The current v2 version is incompatible with the v1 partition table, so it is not possible to upgrade from v1 to v2 via OTA. For partition table details, see [partitions/v2/README.md](partitions/v2/README.md).
+## 2. The three pages
 
-All hardware running v1 can be upgraded to v2 by manually flashing the firmware.
+### Standby page (default)
 
-The stable version of v1 is 1.9.2. You can switch to v1 by running `git checkout v1`. The v1 branch will be maintained until February 2026.
+```
+┌──────────────────────────────────────────────┐
+│ Weather  15~22°C   2026.12.30   [WiFi][bat]85%│ ← top bar
+│                                              │
+│                    18:07                     │ ← 200 px clock (only time shown)
+│                                              │
+│                 24.5°C  68%                  │ ← indoor temp/humidity (SHTC3)
+└──────────────────────────────────────────────┘
+```
 
-### Features Implemented
+Top bar, left to right: `Weather` caption, condition and temperature, `YYYY.MM.DD` date, WiFi icon, battery icon, battery percentage. The 200 px clock in the middle is the only time display and updates once per minute.
 
-- Wi-Fi / ML307 Cat.1 4G
-- Offline voice wake-up [ESP-SR](https://github.com/espressif/esp-sr)
-- Supports two communication protocols ([Websocket](docs/websocket.md) or MQTT+UDP)
-- Uses OPUS audio codec
-- Voice interaction based on streaming ASR + LLM + TTS architecture
-- Speaker recognition, identifies the current speaker [3D Speaker](https://github.com/modelscope/3D-Speaker)
-- OLED / LCD display, supports emoji display
-- Battery display and power management
-- Multi-language support (Chinese, English, Japanese)
-- Supports ESP32-C3, ESP32-S3, ESP32-P4 chip platforms
-- Device-side MCP for device control (Speaker, LED, Servo, GPIO, etc.)
-- Cloud-side MCP to extend large model capabilities (smart home control, PC desktop operation, knowledge search, email, etc.)
-- Customizable wake words, fonts, emojis, and chat backgrounds with online web-based editing ([Custom Assets Generator](https://github.com/78/xiaozhi-assets-generator))
+### Conversation page
 
-## Hardware
+```
+┌──────────────────────────────────────────────┐
+│ [WiFi]      Listening...       [bat] 85%     │ ← top bar (status centered)
+│ Me: what's the weather today                 │
+│ AI: Sunny in Shenzhen, 15 to 22 °C,          │ ← multi-turn history, ~10 lines
+│     indoor 24.5 °C, humidity 68%.            │
+└──────────────────────────────────────────────┘
+```
 
-### Breadboard DIY Practice
+- Body area is 252 px tall (about 10 lines) with 5 px line spacing, rendered with `font_puhui_16_4` — the full 7415-glyph CJK font, so Chinese never drops characters.
+- **Multi-turn buffer**: each line is prefixed by role (`Me:` / `AI:` / `System:`) instead of overwriting the previous message; capped at 24 lines / 1000 bytes and trimmed line-by-line so a UTF-8 sequence is never cut in half.
+- **Tuned for a 1-bit panel**: every label write equals one full-frame SPI transfer, so streaming text only updates the buffer; real renders are throttled to **700 ms**, and overflow is scrolled one line per second, auto-pinned to the bottom.
+- **Latin text cleanup**: `Yes,I can hear you clearly!Let's...` from the server is normalized to `Yes, I can hear you clearly! Let's ...` (space after punctuation, collapsed whitespace, word-based wrapping).
 
-See the Feishu document tutorial:
+### Pomodoro page
 
-👉 ["XiaoZhi AI Chatbot Encyclopedia"](https://ccnphfhqs21z.feishu.cn/wiki/F5krwD16viZoF0kKkvDcrZNYnhb?from=from_copylink)
+```
+┌──────────────────────────────────────────────┐
+│ 14:30 24.5°C 68%        [WiFi][bat] 85%     │
+│           Pomodoro · Focusing                │
+│                   20:35                      │ ← large countdown
+│  ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━      │ ← progress bar
+│              25 min total                    │
+│  [emoji] Focus │ White noise playing         │
+└──────────────────────────────────────────────┘
+```
 
-Breadboard demo:
+---
 
-![Breadboard Demo](docs/v1/wiring2.jpg)
+## 3. Buttons and automatic page switching
 
-### Supports 70+ Open Source Hardware (Partial List)
+| Button | Gesture | Action |
+|---|---|---|
+| **BOOT** (GPIO0) | Single click | Start / stop a voice conversation |
+| | Single click (boot stage) | Enter provisioning mode |
+| **KEY** (GPIO18) | Single click | Cycle standby → conversation → Pomodoro |
+| | Double click | Refresh now: NTP + weather request + redraw |
+| | Long press | Emit system info (serial log only today, see limitations) |
 
-- <a href="https://oshwhub.com/li-chuang-kai-fa-ban/li-chuang-shi-zhan-pai-esp32-s3-kai-fa-ban" target="_blank" title="LiChuang ESP32-S3 Development Board">LiChuang ESP32-S3 Development Board</a>
-- <a href="https://github.com/espressif/esp-box" target="_blank" title="Espressif ESP32-S3-BOX3">Espressif ESP32-S3-BOX3</a>
-- <a href="https://docs.m5stack.com/zh_CN/core/CoreS3" target="_blank" title="M5Stack CoreS3">M5Stack CoreS3</a>
-- <a href="https://docs.m5stack.com/en/atom/Atomic%20Echo%20Base" target="_blank" title="AtomS3R + Echo Base">M5Stack AtomS3R + Echo Base</a>
-- <a href="https://gf.bilibili.com/item/detail/1108782064" target="_blank" title="Magic Button 2.4">Magic Button 2.4</a>
-- <a href="https://www.waveshare.net/shop/ESP32-S3-Touch-AMOLED-1.8.htm" target="_blank" title="Waveshare ESP32-S3-Touch-AMOLED-1.8">Waveshare ESP32-S3-Touch-AMOLED-1.8</a>
-- <a href="https://github.com/Xinyuan-LilyGO/T-Circle-S3" target="_blank" title="LILYGO T-Circle-S3">LILYGO T-Circle-S3</a>
-- <a href="https://oshwhub.com/tenclass01/xmini_c3" target="_blank" title="XiaGe Mini C3">XiaGe Mini C3</a>
-- <a href="https://oshwhub.com/movecall/cuican-ai-pendant-lights-up-y" target="_blank" title="Movecall CuiCan ESP32S3">CuiCan AI Pendant</a>
-- <a href="https://github.com/WMnologo/xingzhi-ai" target="_blank" title="WMnologo-Xingzhi-1.54">WMnologo-Xingzhi-1.54TFT</a>
-- <a href="https://www.seeedstudio.com/SenseCAP-Watcher-W1-A-p-5979.html" target="_blank" title="SenseCAP Watcher">SenseCAP Watcher</a>
-- <a href="https://www.bilibili.com/video/BV1BHJtz6E2S/" target="_blank" title="ESP-HI Low Cost Robot Dog">ESP-HI Low Cost Robot Dog</a>
+Automatic switching: entering `connecting / listening / speaking`, or a state that needs to be read (`provisioning / activating / fatal error`), switches to the conversation page; returning to `idle` switches back to standby. It never steals the page while a Pomodoro is running or music is playing, and a manual page switch cancels the pending "return to standby".
 
-<div style="display: flex; justify-content: space-between;">
-  <a href="docs/v1/lichuang-s3.jpg" target="_blank" title="LiChuang ESP32-S3 Development Board">
-    <img src="docs/v1/lichuang-s3.jpg" width="240" />
-  </a>
-  <a href="docs/v1/espbox3.jpg" target="_blank" title="Espressif ESP32-S3-BOX3">
-    <img src="docs/v1/espbox3.jpg" width="240" />
-  </a>
-  <a href="docs/v1/m5cores3.jpg" target="_blank" title="M5Stack CoreS3">
-    <img src="docs/v1/m5cores3.jpg" width="240" />
-  </a>
-  <a href="docs/v1/atoms3r.jpg" target="_blank" title="AtomS3R + Echo Base">
-    <img src="docs/v1/atoms3r.jpg" width="240" />
-  </a>
-  <a href="docs/v1/magiclick.jpg" target="_blank" title="Magic Button 2.4">
-    <img src="docs/v1/magiclick.jpg" width="240" />
-  </a>
-  <a href="docs/v1/waveshare.jpg" target="_blank" title="Waveshare ESP32-S3-Touch-AMOLED-1.8">
-    <img src="docs/v1/waveshare.jpg" width="240" />
-  </a>
-  <a href="docs/v1/lilygo-t-circle-s3.jpg" target="_blank" title="LILYGO T-Circle-S3">
-    <img src="docs/v1/lilygo-t-circle-s3.jpg" width="240" />
-  </a>
-  <a href="docs/v1/xmini-c3.jpg" target="_blank" title="XiaGe Mini C3">
-    <img src="docs/v1/xmini-c3.jpg" width="240" />
-  </a>
-  <a href="docs/v1/movecall-cuican-esp32s3.jpg" target="_blank" title="CuiCan">
-    <img src="docs/v1/movecall-cuican-esp32s3.jpg" width="240" />
-  </a>
-  <a href="docs/v1/wmnologo_xingzhi_1.54.jpg" target="_blank" title="WMnologo-Xingzhi-1.54">
-    <img src="docs/v1/wmnologo_xingzhi_1.54.jpg" width="240" />
-  </a>
-  <a href="docs/v1/sensecap_watcher.jpg" target="_blank" title="SenseCAP Watcher">
-    <img src="docs/v1/sensecap_watcher.jpg" width="240" />
-  </a>
-  <a href="docs/v1/esp-hi.jpg" target="_blank" title="ESP-HI Low Cost Robot Dog">
-    <img src="docs/v1/esp-hi.jpg" width="240" />
-  </a>
-</div>
+---
 
-## Software
+## 4. On-device weather (Open-Meteo)
 
-### Firmware Flashing
+Weather is fetched by the device itself; the last good reading is kept when offline.
 
-For beginners, it is recommended to use the firmware that can be flashed without setting up a development environment.
+| Item | Detail |
+|---|---|
+| Source | `api.open-meteo.com` — no API key, uncompressed JSON, one HTTPS GET (no zlib needed) |
+| Location | Driven **purely by latitude/longitude**; Open-Meteo does not resolve city names, the name is only a UI/log label |
+| Default | Shenzhen `22.5431, 114.0579` (in `main/boards/waveshare-s3-rlcd-4.2/config.h`) |
+| Auto refresh | Every `WEATHER_REFRESH_MIN` minutes (default 30) |
+| Scheduling | Only issued inside a "continuous idle ≥ 5 s" window, with exponential backoff, so it never competes with the voice path |
+| Display | Today's **low~high** (e.g. `15~22°C`); the URL carries a `timezone` argument so the day boundary is local |
+| Change city | "Set the weather city to Beijing" → `self.weather.location`, persisted in NVS across reboots |
+| External write | `self.weather.update` remains available for cloud-MCP-driven writes |
 
-The firmware connects to the official [xiaozhi.me](https://xiaozhi.me) server by default. Personal users can register an account to use the Qwen real-time model for free.
+> If the temperature looks wrong, check the coordinates rather than the city name — a stale `31.23/120.62` (Suzhou) once showed 7 °C while Shenzhen was 14 °C.
 
-👉 [Beginner's Firmware Flashing Guide](https://ccnphfhqs21z.feishu.cn/wiki/Zpz4wXBtdimBrLk25WdcXzxcnNS)
+## 5. Time and RTC
 
-### Development Environment
+- **NTP**: `ntp.aliyun.com` by default (`NTP_SERVER` in `secret_config.h`); up to 5 retries with exponential backoff, then falls back to RTC.
+- **RTC**: PCF85063 keeps time without power and is written back after a successful NTP sync; recalibrated every 24 h.
+- **Timezone**: `TIMEZONE_STRING` (default `CST-8`). `tm_isdst` is forced to 0 (China has no DST) so garbage stack values can never reach `mktime()`.
+- **Time-jump protection**: if the system epoch drifts more than 2 h from the last valid value, time is restored from RTC and a warning is logged.
 
-- Cursor or VSCode
-- Install ESP-IDF plugin, select SDK version 5.4 or above
-- Linux is better than Windows for faster compilation and fewer driver issues
-- This project uses Google C++ code style, please ensure compliance when submitting code
+## 6. Battery and power saving
 
-### Developer Documentation
+- Sampling: ADC1_CH3 (GPIO4), 10-sample average + EMA (α = 0.1) + parabolic voltage→percentage mapping.
+- Icon tiers: `<20%` empty, `20~59%` half, `≥60%` full; the percentage text follows the same cache and is correct within one second after a page switch.
+- Low battery: shown while discharging below 20% with a single alert sound, hidden again at 25% or above (no flicker around the threshold).
+- Power save: 5 minutes without a button press or conversation slows the background refresh from 1 s to 5 s; any interaction wakes it.
 
-- [Custom Board Guide](docs/custom-board.md) - Learn how to create custom boards for XiaoZhi AI
-- [MCP Protocol IoT Control Usage](docs/mcp-usage.md) - Learn how to control IoT devices via MCP protocol
-- [MCP Protocol Interaction Flow](docs/mcp-protocol.md) - Device-side MCP protocol implementation
-- [MQTT + UDP Hybrid Communication Protocol Document](docs/mqtt-udp.md)
-- [A detailed WebSocket communication protocol document](docs/websocket.md)
+## 7. Memos
 
-## Large Model Configuration
+- Voice: "remind me at 3 pm", "note down: buy milk", "the first one is done", "show my memos", "clear all memos".
+- Storage: NVS namespace `memo`, JSON array `[{"t":"15:00","c":"meeting"}, ...]`, up to 10 entries.
+- Reminders fire only for a strict `HH:MM` (24-hour) value: spoken alert + prompt sound + the entry is removed.
+- Relative times ("in 5 minutes") must be converted to `HH:MM` by the model; the device rejects natural-language times.
 
-If you already have a XiaoZhi AI chatbot device and have connected to the official server, you can log in to the [xiaozhi.me](https://xiaozhi.me) console for configuration.
+## 8. Pomodoro
 
-👉 [Backend Operation Video Tutorial (Old Interface)](https://www.bilibili.com/video/BV1jUCUY2EKM/)
+- Voice: "start a Pomodoro", "focus for 45 minutes", "pause", "resume", "stop", "how much time is left".
+- 1–120 minutes, countdown + progress bar + state text, page switches automatically on start.
+- **White noise requires a microSD card** (`/sdcard/white-noise/*.mp3`, SDMMC CLK=GPIO38 / CMD=GPIO21 / D0=GPIO39). The current prototype has **no card inserted**, so local MP3 playback is "hardware reserved, design pending" — see limitations.
 
-## Related Open Source Projects
+## 9. Device-side MCP tools (13)
 
-For server deployment on personal computers, refer to the following open-source projects:
+| Tool | Purpose | Arguments |
+|---|---|---|
+| `self.system.info` | CPU / uptime / SRAM / PSRAM / battery / WiFi | — |
+| `self.weather.update` | Write weather from the AI side | `city` `text` `temp` `update_time?` |
+| `self.weather.location` | Change and persist weather coordinates | `city` `latitude` `longitude` |
+| `self.disp.network` | Re-enter provisioning mode | — |
+| `self.disp.switch` | Switch page | `mode`: `toggle`/`music`/`weather`/`pomodoro` |
+| `self.pomodoro.start` | Start timer | `minutes` (1-120) `white_noise` |
+| `self.pomodoro.pause` | Pause / resume | — |
+| `self.pomodoro.status` | Remaining time and state | — |
+| `self.pomodoro.stop` | Stop and return to standby | — |
+| `self.memo.add` | Add memo | `content` `time?` (HH:MM) |
+| `self.memo.list` | List memos | — |
+| `self.memo.done` | Remove one memo | `index` (1-10) |
+| `self.memo.clear` | Remove all memos | — |
 
-- [xinnan-tech/xiaozhi-esp32-server](https://github.com/xinnan-tech/xiaozhi-esp32-server) Python server
-- [joey-zhou/xiaozhi-esp32-server-java](https://github.com/joey-zhou/xiaozhi-esp32-server-java) Java server
-- [AnimeAIChat/xiaozhi-server-go](https://github.com/AnimeAIChat/xiaozhi-server-go) Golang server
-- [hackers365/xiaozhi-esp32-server-golang](https://github.com/hackers365/xiaozhi-esp32-server-golang) Golang server
+Protocol details: [MCP flow](docs/mcp-protocol.md), [MCP usage](docs/mcp-usage.md).
 
-Other client projects using the XiaoZhi communication protocol:
+---
 
-- [huangjunsen0406/py-xiaozhi](https://github.com/huangjunsen0406/py-xiaozhi) Python client
-- [TOM88812/xiaozhi-android-client](https://github.com/TOM88812/xiaozhi-android-client) Android client
-- [100askTeam/xiaozhi-linux](http://github.com/100askTeam/xiaozhi-linux) Linux client by 100ask
-- [78/xiaozhi-sf32](https://github.com/78/xiaozhi-sf32) Bluetooth chip firmware by Sichuan
-- [QuecPython/solution-xiaozhiAI](https://github.com/QuecPython/solution-xiaozhiAI) QuecPython firmware by Quectel
+## 10. Hardware
 
-Custom Assets Tools:
+| Block | Part / parameters |
+|---|---|
+| MCU | ESP32-S3-WROOM-1-N16R8 (dual-core LX7 @ 240 MHz, 16 MB flash, 8 MB PSRAM) |
+| Display | 4.2" RLCD, 400×300, 1-bit monochrome, SPI @ 40 MHz, no backlight |
+| Display pins | MOSI=GPIO12, SCK=GPIO11, DC=GPIO5, CS=GPIO40, RST=GPIO41, TE=GPIO6 |
+| Audio | ES8311 (DAC) + ES7210 (4-ch ADC, 2 mics + echo reference) + MAX98357A amp, 24 kHz, PA=GPIO46 |
+| I2S | MCLK=16, WS=45, BCLK=9, DOUT=8, DIN=10 |
+| I2C | I2C0 SDA=13, SCL=14 (ES8311 / ES7210 / SHTC3 / PCF85063) |
+| Environment | SHTC3 (±0.2 °C / ±2 %RH) |
+| RTC | PCF85063 with coin-cell backup |
+| Power | USB-C charging + Li-po, ADC1_CH3 (GPIO4) fuel gauge, 3:1 divider |
+| Storage | microSD slot (SDMMC 1-bit: CLK=38 / CMD=21 / D0=39, mounted at `/sdcard`) — **no card fitted** |
+| Buttons | BOOT=GPIO0, KEY=GPIO18 |
 
-- [78/xiaozhi-assets-generator](https://github.com/78/xiaozhi-assets-generator) Custom Assets Generator (Wake words, fonts, emojis, backgrounds)
+## 11. Getting started
 
-## About the Project
+```bash
+# 1. Environment: ESP-IDF v5.5.2
+source $HOME/esp/v5.5.2/esp-idf/export.sh
 
-This is an open-source ESP32 project, released under the MIT license, allowing anyone to use it for free, including for commercial purposes.
+# 2. Secrets (optional; weather / NTP / timezone live in the board config.h)
+cp main/boards/waveshare-s3-rlcd-4.2/secret_config.h.example \
+   main/boards/waveshare-s3-rlcd-4.2/secret_config.h
 
-We hope this project helps everyone understand AI hardware development and apply rapidly evolving large language models to real hardware devices.
+# 3. Build and flash — the board target is pinned in sdkconfig:
+#    CONFIG_BOARD_TYPE_WAVESHARE_S3_RLCD_4_2=y
+idf.py build          # clean build: -Wall -Wextra -Werror=all
+idf.py -p /dev/tty.usbmodemXXXX flash monitor
+```
 
-If you have any ideas or suggestions, please feel free to raise Issues or join our [Discord](https://discord.gg/bXqgAfRm) or QQ group: 994694848
+Provisioning: single-click BOOT during the boot stage (or say "re-provision" → `self.disp.network`), then join the `Xiaozhi-XXXX` hotspot and open `http://192.168.4.1`, or use the **EspBlufi** app for Bluetooth provisioning (the two modes are mutually exclusive in `menuconfig`).
 
-## Star History
+## 12. Source layout
 
-<a href="https://star-history.com/#78/xiaozhi-esp32&Date">
- <picture>
-   <source media="(prefers-color-scheme: dark)" srcset="https://api.star-history.com/svg?repos=78/xiaozhi-esp32&type=Date&theme=dark" />
-   <source media="(prefers-color-scheme: light)" srcset="https://api.star-history.com/svg?repos=78/xiaozhi-esp32&type=Date" />
-   <img alt="Star History Chart" src="https://api.star-history.com/svg?repos=78/xiaozhi-esp32&type=Date" />
- </picture>
-</a> 
+```
+main/boards/waveshare-s3-rlcd-4.2/
+├── waveshare-s3-rlcd-4.2.cc   Board entry: pins, buttons, 13 MCP tools, fuel gauge
+├── custom_lcd_display.h/.cc   Display core: LVGL init, RGB565→1-bit flush,
+│                              chat buffer/throttling, page switching, AI adapters
+├── weather_ui.cc              Standby page (big clock) + base-class placeholders
+├── music_ui.cc                Conversation page (top bar + scrolling body)
+├── pomodoro_ui.cc             Pomodoro page
+├── rlcd_driver.h/.cc          Panel driver: SPI, pixel LUT, init sequence, contrast
+├── data_update_task.cc        1 s background task: NTP, weather, sensors, battery,
+│                              WiFi, device state, auto page switch, memo alarms
+├── managers/                  weather / sensor / pomodoro / sdcard managers
+├── assets/fonts|icons/        16/24/48/64/200 px fonts, WiFi and battery icons
+└── config.h / config.json     Pins, default city, refresh interval, CI build flags
+```
+
+Render path: LVGL 9 (`esp_lvgl_port`, 50 ms tick) → RGB565 canvas → threshold `0x7FFF` → 1-bit framebuffer (15000 bytes) → full-frame SPI push.
+
+## 13. Known limitations
+
+| Item | Status |
+|---|---|
+| **Local MP3 / white noise** | Driver and player code exist, but the prototype has no microSD card; the playback approach (local files vs. network stream) is still undecided, so it is not advertised as a product feature |
+| **Long-press system info** | Available over serial and by voice (`self.system.info`); the on-screen scrolling area depended on the old standby layout and is not wired up |
+| **Memos on screen** | Data and timed reminders work; the standby layout no longer has a memo card, so use voice |
+| **Deep sleep** | Not implemented; only refresh-rate throttling |
+| **Emoji on conversation page** | Removed to gain four extra text lines; the Pomodoro page still shows emoji |
+| **Charge-state detection** | The ADC scheme cannot distinguish charging from discharging, so the charging icon never triggers |
+
+## 14. Further reading
+
+[Custom board guide](docs/custom-board.md) · [MCP flow](docs/mcp-protocol.md) · [MCP usage](docs/mcp-usage.md) · [Websocket](docs/websocket.md) · [MQTT+UDP](docs/mqtt-udp.md) · [BluFi](docs/blufi.md) · [Code style](docs/code_style.md) · [Board notes](main/boards/waveshare-s3-rlcd-4.2/README.md)
+
+## 15. License and credits
+
+- Firmware based on [78/xiaozhi-esp32](https://github.com/78/xiaozhi-esp32) (MIT).
+- Hardware reference: [Waveshare ESP32-S3-RLCD-4.2 Wiki](https://www.waveshare.com/wiki/ESP32-S3-RLCD-4.2).
+- Weather data by [Open-Meteo](https://open-meteo.com/) (free for non-commercial use).
+- AI services default to the [xiaozhi.me](https://xiaozhi.me) platform, where the agent, model and cloud MCP tools can be configured.
+
+
