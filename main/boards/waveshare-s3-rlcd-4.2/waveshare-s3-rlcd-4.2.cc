@@ -705,6 +705,8 @@ private:
                     mt.url = t.path;   // 以 '/' 开头 → 播放任务走本地文件源
                     mt.title = t.title;
                     mt.artist = t.artist;
+                    // 同名 .lrc 自动配对（UTF-8 才会被使用，GBK 会被跳过并打日志）
+                    mt.lyric_url = SdMusicLibrary::LrcPathFor(t.path);
                     tracks.push_back(std::move(mt));
                 }
                 if (!Application::GetInstance().PlayMusicPlaylist(tracks, 0)) {

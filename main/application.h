@@ -137,6 +137,9 @@ public:
         std::string url;
         std::string title;
         std::string artist;
+        // 可选歌词来源：http(s) 远程 LRC，或以 '/' 开头的本地 .lrc 路径
+        // （SD 卡本地播放时由 SdMusicLibrary::LrcPathFor 自动配对同名文件）
+        std::string lyric_url;
     };
     bool PlayMusicPlaylist(const std::vector<MusicTrack>& tracks, size_t start_index = 0);
     bool PlayNextTrack();

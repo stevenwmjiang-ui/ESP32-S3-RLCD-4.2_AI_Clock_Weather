@@ -20,7 +20,8 @@ This is a product-focused fork of [xiaozhi-esp32](https://github.com/78/xiaozhi-
 | Battery | ADC sampling + EMA filter + parabolic voltage→percentage curve; icon tiers, low-battery popup and alert sound |
 | Memo | Voice CRUD, persisted in NVS, `HH:MM` reminders (spoken alert + sound + auto-remove) |
 | Pomodoro | 1–120 min countdown, pause/resume/stop/status, auto page switch |
-| MCP | 13 device-side tools: system info, weather refresh, city change, page switch, re-provisioning, Pomodoro, memos |
+| Music | **Online MP3 streaming** + **TF-card local playback**: queue, auto-advance, voice skipping, sibling `.lrc` synced lyrics |
+| MCP | 22 device-side tools: system info, weather refresh, city change, page switch, re-provisioning, Pomodoro, memos, music |
 | Power | Idle for 5 min drops the refresh rate from 1 s to 5 s |
 
 ---
@@ -130,7 +131,47 @@ Weather is fetched by the device itself; the last good reading is kept when offl
 - 1–120 minutes, countdown + progress bar + state text, page switches automatically on start.
 - **White noise requires a microSD card** (`/sdcard/white-noise/*.mp3`, SDMMC CLK=GPIO38 / CMD=GPIO21 / D0=GPIO39). The current prototype has **no card inserted**, so local MP3 playback is "hardware reserved, design pending" — see limitations.
 
-## 9. Device-side MCP tools (13)
+## 9. Music playback (streaming + TF card)
+
+The device does **not** search for music. Searching is done by the cloud agent (xiaozhi.me / self-hosted server); the device only plays and controls.
+
+### Two sources, one queue
+
+| Source | Where it comes from | Notes |
+|---|---|---|
+| Online stream | `https` MP3 direct link | handed over by the cloud after it searches; plays while downloading, tolerates empty reads |
+| TF card | `/sdcard/music/*.mp3` | local files, independent of the network; ends at EOF |
+
+Both go through the same `MusicStream` abstraction, so **queueing, auto-advance, skipping, status and the on-screen overlay behave identically**.
+
+### Voice usage
+
+- "play something from the card", "play 晴天" → the device scans the card, matches keywords, queues and plays
+- "play Jay Chou's 晴天" → the cloud searches, then calls `self.music.playlist` / `play_url`
+- "next", "previous", "what song is this", "how much time is left", "stop" → `next / prev / status / stop`
+
+### UI (conversation-page overlay)
+
+While playing, the conversation page is temporarily borrowed by music: the top bar shows `♪ [2/3] title - artist` and the body shows three lyric lines (current line flush left, neighbours indented). When playback stops or ends, the chat view and the standby clock are restored automatically.
+
+**No progress bar**: one label write on the RLCD equals one full-frame SPI transfer; refreshing progress every second would keep the panel flickering and steal CPU. Progress is available by voice instead.
+
+### TF card requirements
+
+| Requirement | Detail |
+|---|---|
+| File system | **FAT32** (exFAT / NTFS unsupported; 64 GB cards often default to exFAT) |
+| Layout | all mp3 files **flat in one folder**, `/sdcard/music/` recommended (falls back to `Music` / `MUSIC` / root). **Sub-directories are not scanned** |
+| File name | `artist - title.mp3` (also accepts `01 - artist - title.mp3`, `title.mp3`); Chinese names supported |
+| Format | **MP3 only** (`ESP_AUDIO_SIMPLE_DEC_TYPE_MP3`); flac / m4a / aac / wav unsupported |
+| Lyrics | a sibling `.lrc` is auto-paired and **must be UTF-8** (GBK files are skipped with a log line; audio is unaffected) |
+| Count | index capped at **100 tracks**, truncated by file name order; anything beyond is not indexed |
+
+### A pitfall worth knowing: WiFi must stay at full power during playback
+
+Playback forces `PowerSaveLevel::PERFORMANCE` (`PS_NONE`) — **including local files**. Skipping it for local files (because "no network is needed") left WiFi in `MAX_MODEM`; the modem-sleep windows repeatedly stall PSRAM/flash access, which is exactly what the esp-sr wake-word inference relies on. Symptom on real hardware: **the wake word never fired for 56 s while music played**.
+
+## 10. Device-side MCP tools (22)
 
 | Tool | Purpose | Arguments |
 |---|---|---|
@@ -147,12 +188,23 @@ Weather is fetched by the device itself; the last good reading is kept when offl
 | `self.memo.list` | List memos | — |
 | `self.memo.done` | Remove one memo | `index` (1-10) |
 | `self.memo.clear` | Remove all memos | — |
+| `self.music.playlist` | **Queue several tracks** (main playback path) | `tracks` (JSON array) `start_index` |
+| `self.music.play_url` | Play one online MP3 direct link | `url` `title` `artist` `lyric` `lyric_url` |
+| `self.music.next` / `prev` | Skip within the queue | — |
+| `self.music.status` | Current track, queue position, elapsed / total | — |
+| `self.music.stop` | Stop playback and clear the queue | — |
+| `self.sd_music.list` | List what is on the TF card | — |
+| `self.sd_music.play` | Play from the card by keyword | `keyword` `limit` (1-20) |
+| `self.sd_music.rescan` | Re-mount and re-scan the card | — |
+
+> Upstream tools also exist: `self.get_device_status`, `self.audio_speaker.set_volume`, `self.screen.*`, `self.reboot`, …
+> `self.music.search` (device-side search) is **not registered by default**: free overseas sources (archive.org, Jamendo audio hosts, SomaFM streams) proved unreachable from the tested network, and advertising the tool steers the model away from the working `playlist/play_url` path. Enable it with `-DMUSIC_ENABLE_DEVICE_SEARCH`.
 
 Protocol details: [MCP flow](docs/mcp-protocol.md), [MCP usage](docs/mcp-usage.md).
 
 ---
 
-## 10. Hardware
+## 11. Hardware
 
 | Block | Part / parameters |
 |---|---|
@@ -165,10 +217,10 @@ Protocol details: [MCP flow](docs/mcp-protocol.md), [MCP usage](docs/mcp-usage.m
 | Environment | SHTC3 (±0.2 °C / ±2 %RH) |
 | RTC | PCF85063 with coin-cell backup |
 | Power | USB-C charging + Li-po, ADC1_CH3 (GPIO4) fuel gauge, 3:1 divider |
-| Storage | microSD slot (SDMMC 1-bit: CLK=38 / CMD=21 / D0=39, mounted at `/sdcard`) — **no card fitted** |
+| Storage | microSD slot (SDMMC 1-bit: CLK=38 / CMD=21 / D0=39, mounted at `/sdcard`) — **FAT32 required** |
 | Buttons | BOOT=GPIO0, KEY=GPIO18 |
 
-## 11. Getting started
+## 12. Getting started
 
 ```bash
 # 1. Environment: ESP-IDF v5.5.2
@@ -186,7 +238,7 @@ idf.py -p /dev/tty.usbmodemXXXX flash monitor
 
 Provisioning: single-click BOOT during the boot stage (or say "re-provision" → `self.disp.network`), then join the `Xiaozhi-XXXX` hotspot and open `http://192.168.4.1`, or use the **EspBlufi** app for Bluetooth provisioning (the two modes are mutually exclusive in `menuconfig`).
 
-## 12. Source layout
+## 13. Source layout
 
 ```
 main/boards/waveshare-s3-rlcd-4.2/
@@ -206,22 +258,24 @@ main/boards/waveshare-s3-rlcd-4.2/
 
 Render path: LVGL 9 (`esp_lvgl_port`, 50 ms tick) → RGB565 canvas → threshold `0x7FFF` → 1-bit framebuffer (15000 bytes) → full-frame SPI push.
 
-## 13. Known limitations
+## 14. Known limitations
 
 | Item | Status |
 |---|---|
-| **Local MP3 / white noise** | Driver and player code exist, but the prototype has no microSD card; the playback approach (local files vs. network stream) is still undecided, so it is not advertised as a product feature |
-| **Long-press system info** | Available over serial and by voice (`self.system.info`); the on-screen scrolling area depended on the old standby layout and is not wired up |
-| **Memos on screen** | Data and timed reminders work; the standby layout no longer has a memo card, so use voice |
+| **TF-card index cap** | 100 tracks, truncated by file-name order, because free internal RAM is only ~60 KB and each entry costs ~250–300 bytes. Covering a full card needs either "directory = category" scanning or a pre-generated `index.json`; not implemented yet |
+| **No sub-directories on the card** | Only one folder is scanned (`/sdcard/music` → `Music` → `MUSIC` → root, first non-empty wins); it does not recurse, so nested folders yield nothing |
+| **`.lrc` must be UTF-8** | GBK lyric files (common from Chinese sites) are detected and skipped; audio playback is unaffected |
+| **Long-press system info** | Fixed: shown in the conversation-page body, auto-returns to standby after 15 s |
 | **Deep sleep** | Not implemented; only refresh-rate throttling |
 | **Emoji on conversation page** | Removed to gain four extra text lines; the Pomodoro page still shows emoji |
 | **Charge-state detection** | The ADC scheme cannot distinguish charging from discharging, so the charging icon never triggers |
+| **Device-side music search** | Disabled (see section 9). Online playback relies on the cloud providing reachable MP3 links |
 
-## 14. Further reading
+## 15. Further reading
 
 [Custom board guide](docs/custom-board.md) · [MCP flow](docs/mcp-protocol.md) · [MCP usage](docs/mcp-usage.md) · [Websocket](docs/websocket.md) · [MQTT+UDP](docs/mqtt-udp.md) · [BluFi](docs/blufi.md) · [Code style](docs/code_style.md) · [Board notes](main/boards/waveshare-s3-rlcd-4.2/README.md)
 
-## 15. License and credits
+## 16. License and credits
 
 - Firmware based on [78/xiaozhi-esp32](https://github.com/78/xiaozhi-esp32) (MIT).
 - Hardware reference: [Waveshare ESP32-S3-RLCD-4.2 Wiki](https://www.waveshare.com/wiki/ESP32-S3-RLCD-4.2).

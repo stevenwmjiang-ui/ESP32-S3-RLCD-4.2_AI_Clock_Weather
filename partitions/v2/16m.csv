@@ -1,8 +1,23 @@
 # ESP-IDF Partition Table
+#
+# 本 fork（waveshare-s3-rlcd-4.2）专用布局调整说明：
+#   原布局 ota_0/ota_1 各 0x4F0000(4.94MB)，而固件已长到 ~4.84MB，
+#   构建持续报 "The smallest app partition is nearly full (2% free)"，
+#   再加字体/功能就会直接溢出链接失败。
+#   实测 assets 分区只用了 2.7MB（generated_assets.bin = 2,822,120 B），
+#   因此把 assets 从 6M 压到 4M，腾出的 2MB 平均分给两个 app 槽：
+#     ota_0/ota_1 = 0x5F0000 (5.94MB)，当前余量 ~1.1MB（18%）
+#     assets      = 0x400000 (4MB)，余量 ~1.3MB
+#   总长仍严格等于 16MB：0x20000 + 0x5F0000*2 + 0x400000 = 0x1000000
+#
+# ⚠️ 分区偏移变更 = 与旧固件 OTA 不兼容，必须整表重新烧录：
+#    idf.py -p PORT flash 会一次性写入全部镜像；
+#    若只走 OTA 升级，必须先全片刷一次新分区表。
+#
 # Name,   Type, SubType, Offset,  Size, Flags
 nvs,      data, nvs,     0x9000,    0x4000,
 otadata,  data, ota,     0xd000,    0x2000,
 phy_init, data, phy,     0xf000,    0x1000,
-ota_0,    app,  ota_0,   0x20000,   0x4F0000,
-ota_1,    app,  ota_1,   0x510000,  0x4F0000,
-assets,   data, spiffs,  0xA00000,  6M
+ota_0,    app,  ota_0,   0x20000,   0x5F0000,
+ota_1,    app,  ota_1,   0x610000,  0x5F0000,
+assets,   data, spiffs,  0xC00000,  0x400000

@@ -169,6 +169,122 @@ bool FindFirstMp3Name(const char* json, size_t len, std::string& file_name) {
     return false;
 }
 
+// ===== LRC 歌词：读取 + 解析（在线与本地 .lrc 共用）=====
+
+// LRC 歌词一行：(时间戳毫秒, 纯文本)
+struct LyricLine {
+    uint32_t time_ms;
+    std::string text;
+};
+
+// 校验 UTF-8。国内下载的 .lrc 常常是 GBK 编码，直接丢给 UTF-8 字库会满屏乱码，
+// 所以本地歌词先做编码校验，不合格就跳过（音频照常播放），并在日志里给出提示。
+bool IsValidUtf8(const std::string& s) {
+    size_t i = 0;
+    while (i < s.size()) {
+        unsigned char c = static_cast<unsigned char>(s[i]);
+        size_t extra;
+        if (c < 0x80) {
+            ++i;
+            continue;
+        } else if ((c & 0xE0) == 0xC0) { extra = 1; }
+        else if ((c & 0xF0) == 0xE0) { extra = 2; }
+        else if ((c & 0xF8) == 0xF0) { extra = 3; }
+        else {
+            return false;   // 0xF8+ 或 0x80/0xC0 开头的非法首字节
+        }
+        if (i + extra >= s.size()) {
+            return false;   // 续字节缺失（字符串被截断）
+        }
+        for (size_t k = 1; k <= extra; ++k) {
+            if ((static_cast<unsigned char>(s[i + k]) & 0xC0) != 0x80) {
+                return false;
+            }
+        }
+        i += extra + 1;
+    }
+    return true;
+}
+
+// 读取小文本文件（.lrc 一般 2~6KB），超过 cap 截断，防异常大文件吃内存
+bool ReadTextFile(const std::string& path, std::string& out, size_t cap = 32768) {
+    FILE* fp = fopen(path.c_str(), "rb");
+    if (fp == nullptr) {
+        return false;
+    }
+    out.clear();
+    out.reserve(4096);
+    char buf[512];
+    size_t n = 0;
+    while ((n = fread(buf, 1, sizeof(buf), fp)) > 0) {
+        out.append(buf, n);
+        if (out.size() >= cap) {
+            break;
+        }
+    }
+    fclose(fp);
+    return !out.empty();
+}
+
+// 解析 LRC：逐行提取 [mm:ss.xx] 时间戳与纯文本，按时间排序，回填总时长
+void ParseLrcText(const std::string& lyric_text, std::vector<LyricLine>& lyrics, uint32_t& total_ms) {
+    size_t pos = 0;
+    while (pos < lyric_text.size()) {
+        size_t line_end = lyric_text.find('\n', pos);
+        if (line_end == std::string::npos) {
+            line_end = lyric_text.size();
+        }
+        std::string line = lyric_text.substr(pos, line_end - pos);
+        pos = line_end + 1;
+
+        if (!line.empty() && line.back() == '\r') {
+            line.pop_back();
+        }
+        if (line.empty()) {
+            continue;
+        }
+
+        std::string pure_text;
+        std::vector<uint32_t> timestamps;
+        size_t i = 0;
+        while (i < line.size() && line[i] == '[') {
+            size_t close = line.find(']', i);
+            if (close == std::string::npos) {
+                break;
+            }
+            std::string tag = line.substr(i + 1, close - i - 1);
+            i = close + 1;
+
+            // 解析时间 mm:ss.xx
+            int mm = 0, ss = 0, ms = 0;
+            if (sscanf(tag.c_str(), "%d:%d.%d", &mm, &ss, &ms) >= 2) {
+                // 毫秒位数补齐：.27 → 270ms，.270 → 270ms，.5 → 500ms
+                if (ms < 10 && tag.find('.') != std::string::npos) {
+                    size_t dot = tag.find('.');
+                    size_t ms_digits = tag.size() - dot - 1;
+                    if (ms_digits == 1) ms *= 100;
+                    else if (ms_digits == 2) ms *= 10;
+                }
+                timestamps.push_back(static_cast<uint32_t>(mm * 60000 + ss * 1000 + ms));
+            }
+            // 非时间标签（如 [ti:标题]）直接跳过
+        }
+        pure_text = line.substr(i);
+        if (pure_text.empty()) {
+            continue;
+        }
+        for (uint32_t ts : timestamps) {
+            lyrics.push_back({ts, pure_text});
+        }
+    }
+
+    std::sort(lyrics.begin(), lyrics.end(),
+              [](const LyricLine& a, const LyricLine& b) { return a.time_ms < b.time_ms; });
+    if (!lyrics.empty()) {
+        total_ms = std::max<uint32_t>(lyrics.back().time_ms, 1);
+    }
+}
+
 struct MusicSearchArgs {
     Application* app = nullptr;
     std::string keyword;
@@ -1416,7 +1532,7 @@ bool Application::PlayMusicPlaylist(const std::vector<MusicTrack>& tracks, size_
         music_index_ = static_cast<int>(start_index);
     }
     const MusicTrack track = tracks[start_index];
-    if (!PlayMusicFromUrlInternal(track.url, track.title, track.artist, "", "", true)) {
+    if (!PlayMusicFromUrlInternal(track.url, track.title, track.artist, "", track.lyric_url, true)) {
         ClearMusicPlaylist();
         return false;
     }
@@ -1437,7 +1553,8 @@ bool Application::PlayNextTrack() {
         music_index_ = idx;
         next_track = music_playlist_[idx];
     }
-    return PlayMusicFromUrlInternal(next_track.url, next_track.title, next_track.artist, "", "", true);
+    return PlayMusicFromUrlInternal(next_track.url, next_track.title, next_track.artist, "",
+                                   next_track.lyric_url, true);
 }
 
 bool Application::PlayPreviousTrack() {
@@ -1454,7 +1571,8 @@ bool Application::PlayPreviousTrack() {
         music_index_ = idx;
         prev_track = music_playlist_[idx];
     }
-    return PlayMusicFromUrlInternal(prev_track.url, prev_track.title, prev_track.artist, "", "", true);
+    return PlayMusicFromUrlInternal(prev_track.url, prev_track.title, prev_track.artist, "",
+                                    prev_track.lyric_url, true);
 }
 
 void Application::ClearMusicPlaylist() {
@@ -1621,92 +1739,50 @@ void Application::MusicPlaybackTask(std::string url, std::string title, std::str
     auto network = board.GetNetwork();
     ESP_LOGI(TAG, "开始播放音乐: %s - %s", title.c_str(), artist.c_str());
 
-    // LRC 歌词结构：(时间戳毫秒, 纯文本)
-    struct LyricLine {
-        uint32_t time_ms;
-        std::string text;
-    };
     std::vector<LyricLine> lyrics;
     size_t current_lyric_idx = 0;
     size_t last_displayed_idx = SIZE_MAX;  // 避免重复刷新
     uint32_t lyric_total_ms = 0;
 
-    // 如果有歌词 URL，拉取并解析 LRC 格式
+    // 歌词来源：以 '/' 开头视为本地 .lrc 文件（SD 卡），否则当远程 URL 拉取。
+    // 内联 lyric 文本不经过这里（调用方已直接 UpdateMusicLyric）。
     if (!lyric_url.empty()) {
-        ESP_LOGI(TAG, "正在拉取歌词: %s", lyric_url.c_str());
-        auto lyric_http = network->CreateHttp(4);  // 用不同的 connect_id，避免和音乐流(3)的 TLS 连接冲突
-        lyric_http->SetHeader("User-Agent", SystemInfo::GetUserAgent());
-        if (lyric_http->Open("GET", lyric_url)) {
-            if (lyric_http->GetStatusCode() == 200) {
-                std::string lyric_text = lyric_http->ReadAll();
-                if (!lyric_text.empty()) {
-                    ESP_LOGI(TAG, "歌词拉取成功，长度=%d bytes", (int)lyric_text.size());
-
-                    // 解析 LRC 歌词：逐行提取 [mm:ss.xx] 时间戳和纯文本
-                    size_t pos = 0;
-                    while (pos < lyric_text.size()) {
-                        // 找到行尾
-                        size_t line_end = lyric_text.find('\n', pos);
-                        if (line_end == std::string::npos) line_end = lyric_text.size();
-                        std::string line = lyric_text.substr(pos, line_end - pos);
-                        pos = line_end + 1;
-
-                        // 去掉行尾 \r
-                        if (!line.empty() && line.back() == '\r') line.pop_back();
-                        if (line.empty()) continue;
-
-                        // 提取所有时间标签 [mm:ss.xx] 或 [mm:ss.xxx]
-                        std::string pure_text;
-                        std::vector<uint32_t> timestamps;
-                        size_t i = 0;
-                        while (i < line.size() && line[i] == '[') {
-                            size_t close = line.find(']', i);
-                            if (close == std::string::npos) break;
-                            std::string tag = line.substr(i + 1, close - i - 1);
-                            i = close + 1;
-
-                            // 尝试解析时间 mm:ss.xx
-                            int mm = 0, ss = 0, ms = 0;
-                            if (sscanf(tag.c_str(), "%d:%d.%d", &mm, &ss, &ms) >= 2) {
-                                // 处理毫秒位数：.27 → 270ms, .270 → 270ms, .5 → 500ms
-                                if (ms < 10 && tag.find('.') != std::string::npos) {
-                                    size_t dot = tag.find('.');
-                                    size_t ms_digits = tag.size() - dot - 1;
-                                    if (ms_digits == 1) ms *= 100;
-                                    else if (ms_digits == 2) ms *= 10;
-                                }
-                                timestamps.push_back(mm * 60000 + ss * 1000 + ms);
-                            }
-                            // 非时间标签（如 [ti:标题]）直接跳过
-                        }
-                        pure_text = line.substr(i);
-
-                        // 跳过空歌词和元信息行
-                        if (pure_text.empty()) continue;
-
-                        // 每个时间戳对应同一句歌词
-                        for (uint32_t ts : timestamps) {
-                            lyrics.push_back({ts, pure_text});
-                        }
-                    }
-
-                    // 按时间排序
-                    std::sort(lyrics.begin(), lyrics.end(),
-                              [](const LyricLine& a, const LyricLine& b) { return a.time_ms < b.time_ms; });
-                    if (!lyrics.empty()) {
-                        lyric_total_ms = std::max<uint32_t>(lyrics.back().time_ms, 1);
-                    }
-
-                    ESP_LOGI(TAG, "LRC 歌词解析完成，共 %d 行有效歌词", (int)lyrics.size());
+        std::string lyric_text;
+        if (IsLocalMusicPath(lyric_url)) {
+            if (ReadTextFile(NormalizeMusicPath(lyric_url), lyric_text)) {
+                if (IsValidUtf8(lyric_text)) {
+                    ESP_LOGI(TAG, "本地歌词读取成功: %s（%d bytes）",
+                             lyric_url.c_str(), static_cast<int>(lyric_text.size()));
                 } else {
-                    ESP_LOGW(TAG, "歌词内容为空");
+                    // 国内下载的 .lrc 常见是 GBK，直接显示会满屏乱码，跳过不影响播放
+                    lyric_text.clear();
+                    ESP_LOGW(TAG, "本地歌词不是 UTF-8 编码（可能是 GBK），已跳过: %s", lyric_url.c_str());
                 }
             } else {
-                ESP_LOGW(TAG, "歌词拉取失败，HTTP 状态码: %d", lyric_http->GetStatusCode());
+                ESP_LOGW(TAG, "本地歌词读取失败: %s", lyric_url.c_str());
             }
-            lyric_http->Close();
         } else {
-            ESP_LOGW(TAG, "歌词拉取失败：无法连接到歌词服务");
+            ESP_LOGI(TAG, "正在拉取歌词: %s", lyric_url.c_str());
+            auto lyric_http = network->CreateHttp(4);  // 用不同的 connect_id，避免和音乐流(3)的 TLS 连接冲突
+            lyric_http->SetHeader("User-Agent", SystemInfo::GetUserAgent());
+            if (lyric_http->Open("GET", lyric_url)) {
+                if (lyric_http->GetStatusCode() == 200) {
+                    lyric_text = lyric_http->ReadAll();
+                    if (lyric_text.empty()) {
+                        ESP_LOGW(TAG, "歌词内容为空");
+                    }
+                } else {
+                    ESP_LOGW(TAG, "歌词拉取失败，HTTP 状态码: %d", lyric_http->GetStatusCode());
+                }
+                lyric_http->Close();
+            } else {
+                ESP_LOGW(TAG, "歌词拉取失败：无法连接到歌词服务");
+            }
+        }
+
+        if (!lyric_text.empty()) {
+            ParseLrcText(lyric_text, lyrics, lyric_total_ms);
+            ESP_LOGI(TAG, "LRC 歌词解析完成，共 %d 行有效歌词", static_cast<int>(lyrics.size()));
         }
     }
     constexpr int kReadBufSize = 2048;

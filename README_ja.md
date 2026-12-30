@@ -20,7 +20,8 @@
 | 電池 | ADC サンプリング + EMA フィルタ + 電圧→残量の放物線近似。アイコン段階表示と低電量アラート |
 | メモ | 音声で追加/一覧/完了/消去、NVS に永続化、`HH:MM` のリマインダー（読み上げ + 通知音 + 自動削除） |
 | ポモドーロ | 1〜120 分のカウントダウン、一時停止/再開/停止/状態確認、自動でページ切替 |
-| MCP | デバイス側ツール 13 個（システム情報、天気更新、都市変更、ページ切替、再設定、ポモドーロ、メモ） |
+| 音楽 | **オンライン MP3 配信** + **TF カード ローカル再生**：キュー再生、自動で次の曲、声で送り、同名 `.lrc` の同期歌詞 |
+| MCP | デバイス側ツール 22 個（システム情報、天気更新、都市変更、ページ切替、再設定、ポモドーロ、メモ、音楽） |
 | 省電力 | 5 分間操作がないと更新間隔を 1 秒 → 5 秒に低速化 |
 
 ---
@@ -104,13 +105,57 @@
 - ポモドーロは 1〜120 分。開始時に自動で該当ページへ切替。
 - **ホワイトノイズは microSD カードが必須**（`/sdcard/white-noise/*.mp3`、SDMMC CLK=GPIO38 / CMD=GPIO21 / D0=GPIO39）。現状の試作機は**カード未挿入**のため、ローカル MP3 再生は「ハードウェア予約・方式未確定」です。
 
-## 7. デバイス側 MCP ツール（13 個）
+- ホワイトノイズとローカル MP3 は同じ SD カード再生経路を使います（`/sdcard/white-noise/*.mp3`、SDMMC CLK=GPIO38 / CMD=GPIO21 / D0=GPIO39）。カードは **FAT32** 必須です。
 
-`self.system.info` / `self.weather.update` / `self.weather.location` / `self.disp.network` / `self.disp.switch` / `self.pomodoro.start` / `self.pomodoro.pause` / `self.pomodoro.status` / `self.pomodoro.stop` / `self.memo.add` / `self.memo.list` / `self.memo.done` / `self.memo.clear`
+## 7. 音楽再生（オンライン + TF カード）
+
+端末側は検索しません。検索はクラウド側（xiaozhi.me エージェント / 自前サーバー）が担当し、端末は再生と操作のみ行います。
+
+### 2 つのソース、同じキュー
+
+| ソース | 出所 | 備考 |
+|---|---|---|
+| オンライン配信 | `https` の MP3 直リンク | クラウドが検索して渡す。ダウンロードしながら再生 |
+| TF カード | `/sdcard/music/*.mp3` | ネット非依存。ファイル末尾で終了 |
+
+両者は同じ `MusicStream` 抽象を通るため、**キュー・自動続き再生・曲送り・状態確認・画面表示が完全に共通**です。
+
+### 音声での使い方
+
+- 「カードの曲を再生」「晴天を再生」→ 端末がカードを走査し、キーワードで一致させてキュー再生
+- 「周杰倫の晴天を再生」→ クラウドが検索して `self.music.playlist` / `play_url` を呼ぶ
+- 「次へ」「前へ」「これは何の曲」「残り時間」「停止」→ `next / prev / status / stop`
+
+### 画面（会話ページの一時的なオーバーレイ）
+
+再生中は会話ページを音楽に借用します。トップバーに `♪ [2/3] 曲名 - アーティスト`、本文に 3 行の歌詞（現在行は詰めなし、前後はインデント）。停止・終了後はチャット表示と待機時計へ自動で戻ります。
+
+**進捗バーを置かない理由**：RLCD では label への 1 回の書き込み＝1 回の全面 SPI 転送です。毎秒進捗を更新すると画面が点滅し続け CPU を奪うため、進捗は音声照会にしました。
+
+### TF カードの条件
+
+| 条件 | 内容 |
+|---|---|
+| ファイルシステム | **FAT32**（exFAT / NTFS 非対応。64GB は exFAT 既定なので要変更） |
+| 配置 | mp3 は **1 つのディレクトリに平坦に**。`/sdcard/music/` 推奨（`Music` / `MUSIC` / 直下へフォールバック）。**サブディレクトリは走査しません** |
+| ファイル名 | `アーティスト - 曲名.mp3`（`01 - アーティスト - 曲名.mp3`、`曲名.mp3` も可）。中国語ファイル名対応済み |
+| 形式 | **MP3 のみ**（`ESP_AUDIO_SIMPLE_DEC_TYPE_MP3`）。flac / m4a / aac / wav 非対応 |
+| 歌詞 | 同名 `.lrc` を自動対応。**UTF-8 必須**（GBK は検出してスキップ、音声は影響なし） |
+| 曲数 | インデックスは **100 曲上限**、ファイル名順で切り詰め。超過分は対象外 |
+
+### 注意すべき落とし穴：再生中は WiFi を省電力にできない
+
+再生中はローカルファイルも含め `PowerSaveLevel::PERFORMANCE`（`PS_NONE`）に固定します。「ローカルは通信不要」とスキップしたところ WiFi が `MAX_MODEM` になり、modem 省電力ウィンドウが PSRAM/flash アクセスを周期的に停止させ、esp-sr のウェイクワード推論が致命的な影響を受けました（実機で再生中に 56 秒間ウェイク不成功）。
+
+## 8. デバイス側 MCP ツール（22 個）
+
+`self.system.info` / `self.weather.update` / `self.weather.location` / `self.disp.network` / `self.disp.switch` / `self.pomodoro.start` / `self.pomodoro.pause` / `self.pomodoro.status` / `self.pomodoro.stop` / `self.memo.add` / `self.memo.list` / `self.memo.done` / `self.memo.clear` / `self.music.playlist` / `self.music.play_url` / `self.music.next` / `self.music.prev` / `self.music.status` / `self.music.stop` / `self.sd_music.list` / `self.sd_music.play` / `self.sd_music.rescan`
+
+なお上流の共通ツール（`self.get_device_status` / `self.audio_speaker.set_volume` / `self.screen.*` / `self.reboot` など）も利用可能です。`self.music.search`（端末側検索）は既定で**登録しません**：実測で海外の無料音源が到達不能であり、登録すると動く `playlist/play_url` を迂回して失敗経路に誘導してしまうため、必要なら `-DMUSIC_ENABLE_DEVICE_SEARCH` で有効化します。
 
 詳細は [MCP 対話フロー](docs/mcp-protocol.md) と [MCP の使い方](docs/mcp-usage.md) を参照してください。
 
-## 8. ハードウェア
+## 9. ハードウェア
 
 | 項目 | 仕様 |
 |---|---|
@@ -121,10 +166,10 @@
 | I2S | MCLK=16 / WS=45 / BCLK=9 / DOUT=8 / DIN=10 |
 | I2C | I2C0 SDA=13 / SCL=14（ES8311, ES7210, SHTC3, PCF85063） |
 | 電源 | USB-C 充電 + リチウム電池、ADC1_CH3（GPIO4）で残量測定（3:1 分圧） |
-| ストレージ | microSD（SDMMC 1bit、`/sdcard`）— **カード未装着** |
+| ストレージ | microSD（SDMMC 1bit、`/sdcard`）— **FAT32 必須** |
 | ボタン | BOOT=GPIO0、KEY=GPIO18 |
 
-## 9. ビルドと書き込み
+## 10. ビルドと書き込み
 
 ```bash
 source $HOME/esp/v5.5.2/esp-idf/export.sh   # ESP-IDF v5.5.2
@@ -135,18 +180,20 @@ idf.py -p /dev/tty.usbmodemXXXX flash monitor
 基板ターゲットは `sdkconfig` に固定済み（`CONFIG_BOARD_TYPE_WAVESHARE_S3_RLCD_4_2=y`）。
 Wi-Fi 設定は、起動直後に BOOT を短押し → ホットスポット `Xiaozhi-XXXX` に接続して `http://192.168.4.1` を開くか、**EspBlufi** アプリで Bluetooth 設定します（両者は `menuconfig` で排他）。
 
-## 10. 既知の制限
+## 11. 既知の制限
 
 | 項目 | 状況 |
 |---|---|
-| ローカル MP3 / ホワイトノイズ | ドライバと再生コードは存在しますがカード未装着で、方式（SD 派 vs ネット派）も未確定。製品機能としては案内していません |
-| 長押しのシステム情報 | シリアルログと音声（`self.system.info`）で取得可。画面のスクロール部は旧レイアウト依存で未接続 |
-| メモの画面表示 | データとリマインダーは動作しますが、待機ページからカードを撤去済み。音声で確認 |
+| TF カードの索引上限 | 100 曲まで（ファイル名順で切り詰め）。空き SRAM が約 60KB で 1 件あたり 250〜300 バイトかかるため、全曲を扱うには「ディレクトリ＝分類」方式または PC 側で `index.json` を事前生成する必要があり、未実装 |
+| サブディレクトリ非対応 | 1 つのディレクトリのみ走査（`/sdcard/music` → `Music` → `MUSIC` → 直下、最初にヒットした場所）。再帰しないため階層を作ると 1 曲も検出できません |
+| `.lrc` は UTF-8 必須 | 中国語サイト由来の GBK は検出してスキップ（音声は影響なし） |
+| 長押しのシステム情報 | 修正済み。会話ページの本文に表示し、15 秒後に待機へ自動復帰 |
 | 深層スリープ | 未実装（更新間隔の抑制のみ） |
 | 会話ページの絵文字 | 本文を 4 行増やすため撤去。ポモドーロページは表示継続 |
 | 充電状態の検出 | ADC 方式では充放電を区別できず、充電アイコンは出ません |
+| 端末側音楽検索 | 無効（7 章参照）。オンライン再生はクラウドが到達可能な直リンクを渡す前提 |
 
-## 11. ライセンスと謝辞
+## 12. ライセンスと謝辞
 
 - ファームウェアは [78/xiaozhi-esp32](https://github.com/78/xiaozhi-esp32)（MIT）ベース。
 - ハードウェア資料：[Waveshare ESP32-S3-RLCD-4.2 Wiki](https://www.waveshare.com/wiki/ESP32-S3-RLCD-4.2)。
