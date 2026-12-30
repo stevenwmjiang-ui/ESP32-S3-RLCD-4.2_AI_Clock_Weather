@@ -37,6 +37,24 @@
 #define RLCD_WIDTH   400
 #define RLCD_HEIGHT  300
 
+// ===== 端侧天气（Open-Meteo，免 Key / 无 gzip / 单请求）=====
+// 经纬度与城市名不属于敏感信息，放在 config.h 而不是 secret_config.h，
+// 避免 main/secret_config.h 与板级 secret_config.h 两份配置漂移。
+//
+// ⚠️ 天气数据完全由下面这对经纬度决定，Open-Meteo 不使用城市名做定位；
+//    WEATHER_CITY_NAME 只是给 UI/日志用的标签，写错不会影响取数，但会误导排查
+//    （曾经写死 31.23/120.62 = 苏州，导致在深圳显示 7°C 而实际 14°C）。
+//
+// 经纬度用字符串而不是浮点宏：工程开启了 CONFIG_NEWLIB_NANO_FORMAT=y，
+// newlib-nano 下 printf 家族的 %f 行为受限，用 %s 拼 URL 更稳也更省 flash。
+//
+// 默认城市：深圳（市民中心 22.5431, 114.0579）
+#define WEATHER_CITY_NAME   "深圳"
+#define WEATHER_LAT_STR     "22.5431"
+#define WEATHER_LON_STR     "114.0579"
+// 自动拉取间隔（分钟）。DataUpdateTask 只在“连续 idle >= 5s”时才发请求。
+#define WEATHER_REFRESH_MIN 30
+
 #define DISPLAY_MIRROR_X false
 #define DISPLAY_MIRROR_Y false
 #define DISPLAY_SWAP_XY  false

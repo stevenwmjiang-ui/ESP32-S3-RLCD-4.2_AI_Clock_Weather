@@ -35,3 +35,17 @@ CONFIG_LV_USE_SNAPSHOT=y
 # CONFIG_FATFS_LFN_NONE is not set
 CONFIG_FATFS_LFN_HEAP=y
 # CONFIG_FATFS_LFN_STACK is not set
+
+# ============================================================
+# 板型必须在这里钉住！
+# sdkconfig 被 .gitignore 忽略（.gitignore:9），一旦被删除/重新生成，
+# Kconfig 会回落到默认值 BOARD_TYPE_BREAD_COMPACT_WIFI
+# （main/Kconfig.projbuild:122），于是 main/CMakeLists.txt:336 的
+# BOARD_TYPE 变成 bread-compact-wifi，boards/waveshare-s3-rlcd-4.2/*.cc
+# 一个都不会参与编译 —— 现象是“后端正常、RLCD 全无显示、无崩溃无 WDT”，
+# 而且 ELF 里搜不到任何 RlcdDriver/CustomLcdDisplay 符号。
+# 对应 main/boards/waveshare-s3-rlcd-4.2/config.json 的 sdkconfig_append。
+# ============================================================
+CONFIG_BOARD_TYPE_WAVESHARE_S3_RLCD_4_2=y
+CONFIG_USE_DEVICE_AEC=y
+# CONFIG_USE_WECHAT_MESSAGE_STYLE is not set

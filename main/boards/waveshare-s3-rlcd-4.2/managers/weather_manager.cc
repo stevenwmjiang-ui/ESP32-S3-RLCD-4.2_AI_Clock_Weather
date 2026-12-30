@@ -4,6 +4,9 @@
 #include "esp_crt_bundle.h"
 #include "cJSON.h"
 #include "zlib.h"
+#include "settings.h"
+#include "../config.h"   // WEATHER_LAT_STR / WEATHER_LON_STR / WEATHER_CITY_NAME
+#include <stdlib.h>
 #include <string.h>
 #include <algorithm>
 #include <cctype>
@@ -241,6 +244,221 @@ bool WeatherManager::update() {
     }
     esp_http_client_cleanup(client);
     return success;
+}
+
+// ==================== 天气定位（NVS 持久化，可运行时更换）====================
+
+// 校验十进制度数字符串：只允许数字/正负号/小数点，且在合法范围内
+static bool IsValidDegree(const std::string& s, double lo, double hi) {
+    if (s.empty() || s.size() > 16) {
+        return false;
+    }
+    int digits = 0;
+    for (char c : s) {
+        if (c == '-' || c == '+' || c == '.') {
+            continue;
+        }
+        if (c < '0' || c > '9') {
+            return false;
+        }
+        ++digits;
+    }
+    if (digits == 0) {
+        return false;
+    }
+    double v = atof(s.c_str());
+    return (v >= lo && v <= hi);
+}
+
+void WeatherManager::ensureLocationLoaded() {
+    if (location_loaded_) {
+        return;
+    }
+    Settings settings("weather", false);
+    city_ = settings.GetString("city", WEATHER_CITY_NAME);
+    lat_  = settings.GetString("lat", WEATHER_LAT_STR);
+    lon_  = settings.GetString("lon", WEATHER_LON_STR);
+    if (!IsValidDegree(lat_, -90.0, 90.0) || !IsValidDegree(lon_, -180.0, 180.0)) {
+        ESP_LOGW(TAG, "NVS 里的天气坐标无效 (lat=%s, lon=%s)，回退默认城市 %s",
+                 lat_.c_str(), lon_.c_str(), WEATHER_CITY_NAME);
+        city_ = WEATHER_CITY_NAME;
+        lat_ = WEATHER_LAT_STR;
+        lon_ = WEATHER_LON_STR;
+    }
+    location_loaded_ = true;
+    ESP_LOGI(TAG, "天气定位: %s (%s, %s)", city_.c_str(), lat_.c_str(), lon_.c_str());
+}
+
+bool WeatherManager::setLocation(const std::string& city,
+                                 const std::string& latitude,
+                                 const std::string& longitude) {
+    if (!IsValidDegree(latitude, -90.0, 90.0) ||
+        !IsValidDegree(longitude, -180.0, 180.0)) {
+        ESP_LOGW(TAG, "天气坐标非法: lat=%s lon=%s", latitude.c_str(), longitude.c_str());
+        return false;
+    }
+    ensureLocationLoaded();
+    if (!city.empty()) {
+        city_ = city;
+    }
+    lat_ = latitude;
+    lon_ = longitude;
+
+    Settings settings("weather", true);
+    settings.SetString("city", city_);
+    settings.SetString("lat", lat_);
+    settings.SetString("lon", lon_);
+    ESP_LOGI(TAG, "天气定位已更新并持久化: %s (%s, %s)",
+             city_.c_str(), lat_.c_str(), lon_.c_str());
+    return true;
+}
+
+void WeatherManager::getLocation(std::string& city, std::string& latitude, std::string& longitude) {
+    ensureLocationLoaded();
+    city = city_;
+    latitude = lat_;
+    longitude = lon_;
+}
+
+// ==================== Open-Meteo（免 Key 端侧天气源）====================
+//
+// 为什么不用仓库里已有的和风 update()：
+//   1) 它先请求 /geo/v2/city/lookup?location=auto_ip 做 IP 定位，
+//      而 devapi.qweather.com 的正确路径是 /geo2/v2/city/lookup，
+//      且免费版对 auto_ip 有限制 —— 实测这类请求常返回 code!=200，
+//      于是永远走“默认城市 苏州”的兜底，温度也可能拿不到；
+//   2) 需要 API Key、需要 gzip 解压（多占 zlib 依赖）。
+// Open-Meteo 单次 HTTPS GET 即可，返回**未压缩** JSON：
+//   {"current_weather":{"temperature":8.3,"weathercode":0,...}, ...}
+// 因此这里复用已有的 response_buffer / http_event_handler，
+// 不引入 zlib、不引入新依赖，新增代码只有下面这一小段。
+static const struct {
+    int code;
+    const char* text;
+} kOpenMeteoCodes[] = {
+    {0, "晴"}, {1, "晴"}, {2, "多云"}, {3, "阴"},
+    {45, "雾"}, {48, "雾凇"},
+    {51, "小雨"}, {53, "小雨"}, {55, "小雨"},
+    {56, "冻雨"}, {57, "冻雨"},
+    {61, "小雨"}, {63, "中雨"}, {65, "大雨"},
+    {66, "冻雨"}, {67, "冻雨"},
+    {71, "小雪"}, {73, "中雪"}, {75, "大雪"}, {77, "雪粒"},
+    {80, "阵雨"}, {81, "阵雨"}, {82, "强阵雨"},
+    {85, "阵雪"}, {86, "阵雪"},
+    {95, "雷暴"}, {96, "雷暴"}, {99, "雷暴"},
+};
+
+static const char* openMeteoWeatherText(int code) {
+    for (const auto& e : kOpenMeteoCodes) {
+        if (e.code == code) {
+            return e.text;
+        }
+    }
+    return "未知";
+}
+
+// 摄氏度四舍五入成整数（含负温度），避免依赖 newlib-nano 下的 %f 格式化
+static int RoundCelsius(double v) {
+    return (v < 0.0) ? (int)(v - 0.5) : (int)(v + 0.5);
+}
+
+bool WeatherManager::updateOpenMeteo() {
+    if (response_buffer == NULL) {
+        ESP_LOGW(TAG, "Open-Meteo: 响应缓冲区未分配");
+        return false;
+    }
+    ensureLocationLoaded();
+
+    response_len = 0;
+    memset(response_buffer, 0, RESPONSE_BUFFER_SIZE);
+
+    // daily 用于“今日最低~最高”的预报口径（与天气 App 一致）；
+    // timezone 必须带上，否则 forecast_days=1 取的是 UTC 日，会把昨天/今天混在一起。
+    char url[256];
+    snprintf(url, sizeof(url),
+             "https://api.open-meteo.com/v1/forecast"
+             "?latitude=%s&longitude=%s"
+             "&current_weather=true"
+             "&daily=temperature_2m_min,temperature_2m_max"
+             "&forecast_days=1&timezone=Asia/Shanghai",
+             lat_.c_str(), lon_.c_str());
+
+    ESP_LOGI(TAG, "Open-Meteo 拉取天气: %s (%s, %s)...",
+             city_.c_str(), lat_.c_str(), lon_.c_str());
+
+    esp_http_client_config_t cfg = {};
+    cfg.url = url;
+    cfg.event_handler = http_event_handler;
+    cfg.timeout_ms = 10000;
+    cfg.crt_bundle_attach = esp_crt_bundle_attach;
+
+    esp_http_client_handle_t client = esp_http_client_init(&cfg);
+    if (client == NULL) {
+        ESP_LOGE(TAG, "Open-Meteo: http client 初始化失败");
+        return false;
+    }
+
+    esp_err_t err = esp_http_client_perform(client);
+    int status = esp_http_client_get_status_code(client);
+    int body_len = response_len;
+    esp_http_client_cleanup(client);
+
+    if (err != ESP_OK || status != 200 || body_len <= 0) {
+        ESP_LOGW(TAG, "Open-Meteo 请求失败 (err=%d, status=%d, len=%d)", err, status, body_len);
+        return false;
+    }
+    response_buffer[body_len] = '\0';
+
+    cJSON* root = cJSON_Parse(response_buffer);
+    if (root == NULL) {
+        ESP_LOGW(TAG, "Open-Meteo JSON 解析失败 (len=%d, head=%.60s)", body_len, response_buffer);
+        return false;
+    }
+
+    bool ok = false;
+    cJSON* cur = cJSON_GetObjectItemCaseSensitive(root, "current_weather");
+    cJSON* temp = cur ? cJSON_GetObjectItemCaseSensitive(cur, "temperature") : NULL;
+    cJSON* code = cur ? cJSON_GetObjectItemCaseSensitive(cur, "weathercode") : NULL;
+    if (cJSON_IsNumber(temp)) {
+        // 温度显示：优先“今日最低~最高”（天气预报口径，例如 14~19），
+        // 拿不到 daily 时退回当前温度（例如 19）。全程整数，不依赖 %f。
+        char temp_buf[24];
+        bool have_range = false;
+        cJSON* daily = cJSON_GetObjectItemCaseSensitive(root, "daily");
+        cJSON* a_min = daily ? cJSON_GetObjectItemCaseSensitive(daily, "temperature_2m_min") : NULL;
+        cJSON* a_max = daily ? cJSON_GetObjectItemCaseSensitive(daily, "temperature_2m_max") : NULL;
+        if (cJSON_IsArray(a_min) && cJSON_GetArraySize(a_min) > 0 &&
+            cJSON_IsArray(a_max) && cJSON_GetArraySize(a_max) > 0) {
+            cJSON* v_min = cJSON_GetArrayItem(a_min, 0);
+            cJSON* v_max = cJSON_GetArrayItem(a_max, 0);
+            if (cJSON_IsNumber(v_min) && cJSON_IsNumber(v_max)) {
+                int imin = RoundCelsius(v_min->valuedouble);
+                int imax = RoundCelsius(v_max->valuedouble);
+                if (imax >= imin) {
+                    snprintf(temp_buf, sizeof(temp_buf), "%d~%d", imin, imax);
+                    have_range = true;
+                }
+            }
+        }
+        if (!have_range) {
+            snprintf(temp_buf, sizeof(temp_buf), "%d", RoundCelsius(temp->valuedouble));
+        }
+
+        latest_data_.temp = temp_buf;
+        latest_data_.text = openMeteoWeatherText(cJSON_IsNumber(code) ? (int)code->valuedouble : -1);
+        latest_data_.city = city_;
+        latest_data_.update_time = "open-meteo";
+        latest_data_.valid = true;
+        ok = true;
+        ESP_LOGI(TAG, "Open-Meteo 天气更新成功: %s %s°C (当前 %d°C, code=%d)",
+                 latest_data_.text.c_str(), latest_data_.temp.c_str(),
+                 RoundCelsius(temp->valuedouble),
+                 cJSON_IsNumber(code) ? (int)code->valuedouble : -1);
+    } else {
+        ESP_LOGW(TAG, "Open-Meteo 响应缺少 current_weather.temperature");
+    }
+    cJSON_Delete(root);
+    return ok;
 }
 
 void WeatherManager::parseWeatherJson(const char* json_data) {

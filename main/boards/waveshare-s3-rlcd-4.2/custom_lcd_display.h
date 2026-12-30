@@ -2,6 +2,7 @@
 #define __CUSTOM_LCD_DISPLAY_H__
 
 #include <atomic>
+#include <string>
 #include <driver/gpio.h>
 #include "lcd_display.h"
 #include "rlcd_driver.h"
@@ -36,6 +37,11 @@ private:
         MODE_POMODORO = 2,
     };
     DisplayMode display_mode_ = MODE_WEATHER;
+
+    // 是否因为“对话开始”被自动切到对话页。
+    // 只有该标志为 true 时，回到空闲才会自动切回待机页；
+    // 用户手动按 KEY 切页（或语音切页）会清掉它，避免和用户的主动选择打架。
+    bool auto_chat_page_ = false;
 
     // RLCD 硬件驱动（独立模块，负责 SPI 通信和像素操作）
     RlcdDriver *rlcd_ = nullptr;
@@ -75,6 +81,8 @@ private:
     lv_obj_t *music_chat_status_label_ = nullptr; // 音乐页面：小智状态文案
     lv_obj_t *music_emotion_label_ = nullptr; // 音乐页面：小智情绪标签
     lv_obj_t *music_emotion_img_ = nullptr;   // 音乐页面：小智表情图片（和天气页 emotion_img_ 对应）
+    lv_obj_t *music_state_label_ = nullptr;   // 对话页：顶部居中的设备状态文字（聆听中.../说话中...）
+    lv_obj_t *music_chat_scroll_ = nullptr;   // 对话页：正文滚动容器（长文本底部不被裁切）
 
     // ===== 番茄钟 UI 组件 =====
     lv_obj_t *pomo_state_label_ = nullptr;       // 状态文字（"专注中"/"休息中"/"已暂停"）
@@ -110,12 +118,42 @@ private:
     static const uint32_t IDLE_TIMEOUT_MS = 5 * 60 * 1000;  // 5 分钟无活动进入省电
     static const int NORMAL_REFRESH_MS = 1000;  // 正常刷新间隔 1 秒
     static const int SAVING_REFRESH_MS = 5000;  // 省电刷新间隔 5 秒
+
+    // ===== 对话页正文缓冲 / 节流 / 慢速滚动 =====
+    // RLCD 每写一次 label 就等于一次全帧 SPI 推送，流式逐字刷新会把屏幕刷爆。
+    // 因此：SetChatMessage 只改缓冲 + 置脏，真正的 label 写入按 kChatRenderMinMs 节流，
+    // 剩余内容交给 DataUpdateTask 的 1 秒节拍做“一行一步”的慢速滚动。
+    static const uint32_t kChatRenderMinMs  = 700;    // 两次真实渲染的最小间隔
+    static const size_t   kChatMaxChars     = 1000;   // 历史总字节上限（按整行裁剪）
+    static const int      kChatMaxLines     = 24;     // 历史最大行数
+    static const size_t   kChatMaxMsgChars  = 300;    // 单条消息最大字符数
+    static const int      kChatScrollStepPx = 25;     // 慢速滚动步长 = 1 行（line_height 20 + 5）
+    std::string chat_history_;                        // 多轮对话累积文本
+    bool     chat_dirty_ = false;                     // 有尚未渲染的新内容
+    uint32_t chat_last_render_ms_ = 0;                // 上次真正写 label 的时刻
+    int      chat_scroll_y_ = 0;                      // 我们自己维护的滚动位置
+
+    // 以下三个方法都要求调用者已持有 DisplayLock
+    void AppendChatLine(const char* role, const std::string& text);
+    void RenderChatHistory(bool jump_to_bottom);
+    void StepChatScroll();
+    void ResetChatHistoryInternal();
     
     // 上次更新的值（用于避免不必要的 UI 刷新）
     int last_min_ = -1;
     time_t last_valid_epoch_ = 0;  // NTP 同步后记录正确的 epoch，用于检测时间被外部篡改
     float last_temp_ = -99.0f;
     float last_humi_ = -99.0f;
+
+    // 已经渲染到屏幕上的状态值。
+    // 之前这些是 DataUpdateTask 里的函数内 static 变量：三套页面共用一份缓存，
+    // 切到新页面时因为"值没变"而跳过写 label，新页面控件永远停在占位符
+    // （待机页电池图标不更新、音乐页一直显示 --% 都是这个根因）。
+    // 现在改成成员变量，ApplyDisplayMode() 切页时统一置脏。
+    int shown_battery_level_ = -1;   // 已显示的电量百分比
+    int shown_battery_icon_ = -1;    // 已显示的电池图标档位 0=low 1=medium 2=full 3=charging
+    int shown_wifi_state_ = -1;      // 已显示的 WiFi 档位（按 DeviceState 映射）
+    std::string shown_weather_text_; // 已显示的天气文本
 
     // LVGL flush 回调（将 RGB565 转换为 1-bit 并刷新到 RLCD）
     static void Lvgl_flush_cb(lv_display_t * disp, const lv_area_t * area, uint8_t * color_p);
@@ -125,9 +163,17 @@ private:
     void SetupMusicUI();
     void SetupPomodoroUI();
     void ApplyDisplayMode();
+
+    // 给基类创建隐藏的占位控件（status_label_ / notification_label_ /
+    // container_ / low_battery_popup_ / emoji_* / chat_message_label_ ...），
+    // 否则基类的 SetStatus()/ShowNotification() 会因判空而静默丢弃提示。
+    void SetupBasePlaceholders();
     
     // 备忘录
     void LoadMemoFromNvs();   // 从 NVS 加载备忘录到 UI
+
+    // 把规范化后的 AI 文本写入对话标签，并把滚动容器拉到底部（保证长文本底部可见）
+    void UpdateConversationLabel(lv_obj_t* label, lv_obj_t* scroll, const std::string& text);
     
     // 数据更新任务（实现在 data_update_task.cc）
     static void DataUpdateTask(void *arg);

@@ -26,7 +26,10 @@
 #include "managers/sensor_manager.h"
 #include "managers/weather_manager.h"
 #include "managers/pomodoro_manager.h"
-#include "secret_config.h"
+#include "config.h"              // WEATHER_REFRESH_MIN（端侧天气调度）
+#include "secret_config.h"       // 与 sensor_manager 一致，用板级目录内的同一份配置
+                                 // （旧写法 "../../secret_config.h" 会指到 main/secret_config.h，
+                                 //  两份内容相同但存在漂移风险）
 
 // 声明状态栏图标（DataUpdateTask 需要更新图标）
 LV_IMAGE_DECLARE(ui_img_wifi);
@@ -68,6 +71,12 @@ void CustomLcdDisplay::DataUpdateTask(void *arg) {
     int cached_battery_level = 0;
     bool cached_charging = false, cached_discharging = false;
     bool battery_cached = false;
+
+    // 端侧天气（Open-Meteo）调度状态
+    bool weather_synced = false;
+    uint32_t weather_last_sync_ms = 0;
+    uint32_t weather_last_try_ms = 0;
+    uint32_t weather_retry_delay_ms = 0;   // 失败退避，0 = 无需等待
     
     // 等待一会让系统启动完成
     vTaskDelay(pdMS_TO_TICKS(3000));
@@ -163,8 +172,37 @@ void CustomLcdDisplay::DataUpdateTask(void *arg) {
             }
         }
         
-        // ===== 天气更新 =====
-        // 暂时停用板载和风天气自动拉取，天气由 AI 通过 MCP 主动写入
+        // ===== 天气更新（端侧 Open-Meteo，免 Key / 免定位 / 无 gzip）=====
+        // 必须在 DisplayLockGuard 之外执行：HTTPS 握手 + 请求可能耗时 1~3 秒，
+        // 持锁会卡住 LVGL 任务与语音链路。
+        // 复用 NTP 同款“连续 idle >= 5s”保护，避免和对话抢网络/内存。
+        if (network_connected && idle_long_enough) {
+            const uint32_t weather_interval_ms = (uint32_t)WEATHER_REFRESH_MIN * 60u * 1000u;
+            // MCP 换城市会置 refresh 标志，要求立刻重拉（不必等满 30 分钟）
+            bool force_refresh = WeatherManager::getInstance().hasRefreshRequest();
+            bool should_fetch = force_refresh || (!weather_synced) ||
+                (weather_last_sync_ms > 0 && (now_ms - weather_last_sync_ms) > weather_interval_ms);
+
+            if (should_fetch &&
+                (weather_retry_delay_ms == 0 || (now_ms - weather_last_try_ms) >= weather_retry_delay_ms)) {
+                weather_last_try_ms = now_ms;
+                WeatherManager::getInstance().clearRefreshRequest();
+                bool ok = WeatherManager::getInstance().updateOpenMeteo();
+                if (ok) {
+                    weather_synced = true;
+                    weather_last_sync_ms = now_ms;
+                    weather_retry_delay_ms = 0;
+                    // 强制下一轮把新天气写进 label（去抖缓存置脏）
+                    self->shown_weather_text_.clear();
+                } else {
+                    weather_retry_delay_ms = (weather_retry_delay_ms == 0)
+                        ? 60u * 1000u : weather_retry_delay_ms * 2u;
+                    const uint32_t cap = (uint32_t)WEATHER_REFRESH_MIN * 60u * 1000u;
+                    if (weather_retry_delay_ms > cap) weather_retry_delay_ms = cap;
+                    ESP_LOGW(TAG, "天气拉取失败，%u 秒后重试", (unsigned)(weather_retry_delay_ms / 1000));
+                }
+            }
+        }
         
         // ===== 时间获取（在锁外也需要用，所以先获取）=====
         time_t now;
@@ -179,15 +217,22 @@ void CustomLcdDisplay::DataUpdateTask(void *arg) {
         if (!self->showing_system_info_) {
             DisplayLockGuard lock(self);
             
-            // 时间跳变保护：NTP 同步后，如果系统 epoch 被外部改了（偏差>2小时），
-            // 从硬件 RTC 恢复正确时间
+            // 时间跳变保护：仅在 NTP 同步成功之后才“武装”（time_synced && last_valid_epoch_>0）。
+            // last_valid_epoch_ 每轮跟随 now 重新基准，因此 drift 正常 ≈ 1s（省电模式 ≈5s），
+            // 它能抓到的是“两次轮询之间发生的时间跳变”（>2 小时），而不是长期慢漂。
+            // 注意：开机阶段 NTP 尚未成功时本保护未生效——历史上那次 +8h 跳变
+            // 就发生在这个窗口（来源是 ota.cc 把 timezone_offset 写进了 UTC epoch，
+            // 该问题已在 main/ota.cc 修复），所以这里保留为兜底而非主防线。
             if (time_synced && self->last_valid_epoch_ > 0) {
                 long drift = (long)(now - self->last_valid_epoch_);
                 // 正常每秒循环 drift ≈ 1s，如果绝对值 > 7200s（2小时），肯定异常
                 if (drift < -7200 || drift > 7200) {
                     ESP_LOGW(TAG, "系统时间被篡改（偏差 %ld 秒），从 RTC 恢复", drift);
-                    struct tm rtc_tm;
+                    // 必须零初始化：getRtcTime() 不填 tm_isdst，
+                    // 栈上垃圾值直接进 mktime() 属于未定义行为。
+                    struct tm rtc_tm = {};
                     SensorManager::getInstance().getRtcTime(&rtc_tm);
+                    rtc_tm.tm_isdst = 0;   // 中国无夏令时，固定 0
                     time_t rtc_epoch = mktime(&rtc_tm);
                     if (rtc_epoch > 1700000000) {
                         struct timeval tv = { .tv_sec = rtc_epoch, .tv_usec = 0 };
@@ -210,15 +255,21 @@ void CustomLcdDisplay::DataUpdateTask(void *arg) {
                 if (self->music_time_label_) lv_label_set_text(self->music_time_label_, time_buf);
                 if (self->pomo_time_label_) lv_label_set_text(self->pomo_time_label_, time_buf);
 
-                const char *weeks_en[] = {"SUN", "MON", "TUE", "WED", "THU", "FRI", "SAT"};
-                if (self->day_label_) lv_label_set_text(self->day_label_, weeks_en[timeinfo.tm_wday]);
+                // 待机页顶栏日期（UI 01: "2025.12.11"）。
+                // 直接由系统本地时间格式化，不再依赖 weather_ui 里的 LVGL 定时器
+                // 去“反解”标签文本（旧做法在 newlib C locale 下 strftime("%a")
+                // 返回 "Sun"，与硬编码的 "SUN" 比较永远失败 -> 星期恒为“周三”）。
+                char date_buf[16];
+                strftime(date_buf, sizeof(date_buf), "%Y.%m.%d", &timeinfo);
+                if (self->day_label_) lv_label_set_text(self->day_label_, date_buf);
 
-                char date_buf[8];
-                snprintf(date_buf, sizeof(date_buf), "%d", timeinfo.tm_mday);
-                if (self->date_num_label_) lv_label_set_text(self->date_num_label_, date_buf);
+                // 兼容旧日历卡片布局（当前待机页没有该控件，判空自动跳过）
+                char day_num_buf[8];
+                snprintf(day_num_buf, sizeof(day_num_buf), "%d", timeinfo.tm_mday);
+                if (self->date_num_label_) lv_label_set_text(self->date_num_label_, day_num_buf);
 
                 self->last_min_ = timeinfo.tm_min;
-                ESP_LOGI(TAG, "时间已更新: %s, %s, %d日", time_buf, weeks_en[timeinfo.tm_wday], timeinfo.tm_mday);
+                ESP_LOGI(TAG, "时间已更新: %s, %s", time_buf, date_buf);
             }
         }  // DisplayLockGuard 自动释放
 
@@ -317,16 +368,19 @@ void CustomLcdDisplay::DataUpdateTask(void *arg) {
                     }
                 }
 
-                // 3. 天气更新（内容变化时才刷新，避免无效重绘）
+                // 3. 天气更新（待机页顶栏显示 "晴 8°C"，内容变化时才刷新，避免无效重绘）
                 WeatherData wd = WeatherManager::getInstance().getLatestData();
                 if (wd.valid && self->weather_label_) {
                     char weather_buf[48];
-                    snprintf(weather_buf, sizeof(weather_buf), "%s %s %s°C",
-                             wd.city.c_str(), wd.text.c_str(), wd.temp.c_str());
-                    static std::string last_weather_text;
-                    if (last_weather_text != weather_buf) {
+                    if (wd.text.empty()) {
+                        snprintf(weather_buf, sizeof(weather_buf), "%s°C", wd.temp.c_str());
+                    } else {
+                        snprintf(weather_buf, sizeof(weather_buf), "%s %s°C",
+                                 wd.text.c_str(), wd.temp.c_str());
+                    }
+                    if (self->shown_weather_text_ != weather_buf) {
                         lv_label_set_text(self->weather_label_, weather_buf);
-                        last_weather_text = weather_buf;
+                        self->shown_weather_text_ = weather_buf;
                     }
                 }
 
@@ -346,8 +400,6 @@ void CustomLcdDisplay::DataUpdateTask(void *arg) {
                 }
 
                 if (battery_cached) {
-                    static int last_icon_mode = -1;       // 0=low,1=medium,2=full,3=charging
-                    static int last_battery_level = -1;   // 上次显示的电量百分比
                     int icon_mode = 2;
                     if (cached_charging) {
                         icon_mode = 3;
@@ -357,7 +409,7 @@ void CustomLcdDisplay::DataUpdateTask(void *arg) {
                         icon_mode = 1;
                     }
 
-                    if (icon_mode != last_icon_mode) {
+                    if (icon_mode != self->shown_battery_icon_) {
                         const void* icon_src = &ui_img_battery_full;
                         if (icon_mode == 3) icon_src = &ui_img_battery_charging;
                         else if (icon_mode == 0) icon_src = &ui_img_battery_low;
@@ -372,16 +424,16 @@ void CustomLcdDisplay::DataUpdateTask(void *arg) {
                         if (self->pomo_battery_icon_img_) {
                             lv_image_set_src(self->pomo_battery_icon_img_, icon_src);
                         }
-                        last_icon_mode = icon_mode;
+                        self->shown_battery_icon_ = icon_mode;
                     }
 
-                    if (self->battery_pct_label_ && cached_battery_level != last_battery_level) {
+                    if (cached_battery_level != self->shown_battery_level_) {
                         char bat_buf[16];
                         snprintf(bat_buf, sizeof(bat_buf), "%d%%", cached_battery_level);
-                        lv_label_set_text(self->battery_pct_label_, bat_buf);
+                        if (self->battery_pct_label_) lv_label_set_text(self->battery_pct_label_, bat_buf);
                         if (self->music_battery_pct_label_) lv_label_set_text(self->music_battery_pct_label_, bat_buf);
                         if (self->pomo_battery_pct_label_) lv_label_set_text(self->pomo_battery_pct_label_, bat_buf);
-                        last_battery_level = cached_battery_level;
+                        self->shown_battery_level_ = cached_battery_level;
                     }
 
                     // 低电量提醒（对齐原版行为）：
@@ -402,9 +454,8 @@ void CustomLcdDisplay::DataUpdateTask(void *arg) {
                     }
                 }
 
-                // 5. WiFi 图标更新（状态变化时才更新）
-                static DeviceState last_wifi_state = kDeviceStateUnknown;
-                if (ds != last_wifi_state) {
+                // 5. WiFi 图标更新（状态变化时才更新；切页时 shown_wifi_state_ 被置 -1 强制重绘）
+                if (static_cast<int>(ds) != self->shown_wifi_state_) {
                     const void* wifi_src = &ui_img_wifi_off;
                     if (ds != kDeviceStateStarting && ds != kDeviceStateWifiConfiguring) {
                         wifi_src = &ui_img_wifi;
@@ -420,7 +471,7 @@ void CustomLcdDisplay::DataUpdateTask(void *arg) {
                     if (self->pomo_wifi_icon_img_) {
                         lv_image_set_src(self->pomo_wifi_icon_img_, wifi_src);
                     }
-                    last_wifi_state = ds;
+                    self->shown_wifi_state_ = static_cast<int>(ds);
                 }
             }
 
@@ -439,7 +490,7 @@ void CustomLcdDisplay::DataUpdateTask(void *arg) {
                 switch (ds) {
                     case kDeviceStateConnecting:      emotion_text = "连接"; status_text = "连接中..."; break;
                     case kDeviceStateListening:       emotion_text = "聆听"; status_text = "聆听中..."; break;
-                    case kDeviceStateSpeaking:        emotion_text = "说话"; break;  // 对话文字由 SetChatMessage 更新
+                    case kDeviceStateSpeaking:        emotion_text = "说话"; status_text = "说话中..."; break;
                     case kDeviceStateStarting:        emotion_text = "启动"; status_text = "启动中..."; break;
                     case kDeviceStateWifiConfiguring: emotion_text = "配网"; break;   // 详细文案由 Alert() -> SetChatMessage 设置
                     case kDeviceStateUpgrading:       emotion_text = "升级"; status_text = "升级中..."; break;
@@ -472,17 +523,60 @@ void CustomLcdDisplay::DataUpdateTask(void *arg) {
                     lv_obj_align(self->chat_status_label_, LV_ALIGN_LEFT_MID, 64 + 20, 0);
                     lv_label_set_text(self->chat_status_label_, status_text);
                 }
-                if (ds != kDeviceStateSpeaking && ds != kDeviceStateWifiConfiguring &&
-                    ds != kDeviceStateActivating && self->music_chat_status_label_ && strlen(status_text) > 0) {
-                    lv_label_set_long_mode(self->music_chat_status_label_, LV_LABEL_LONG_WRAP);
-                    lv_label_set_text(self->music_chat_status_label_, status_text);
+                // 对话页顶栏状态文字（UI 02 中 "Listening..." 的位置）。
+                // 关键：这里不能再写 music_chat_status_label_ —— 那是正文标签，
+                // 被状态短文案覆盖就会出现“正文里混进 聆听中... / 句首出现异常字符”。
+                if (self->music_state_label_) {
+                    const char* state_text = (strlen(status_text) > 0) ? status_text : emotion_text;
+                    lv_label_set_text(self->music_state_label_, state_text);
                 }
                 if (!pomo_running && ds != kDeviceStateSpeaking && ds != kDeviceStateWifiConfiguring &&
                     ds != kDeviceStateActivating && self->pomo_chat_status_label_ && strlen(status_text) > 0) {
                     lv_label_set_long_mode(self->pomo_chat_status_label_, LV_LABEL_LONG_WRAP);
                     lv_label_set_text(self->pomo_chat_status_label_, status_text);
                 }
+                // ===== 对话自动切页 =====
+                // 一开始交互就进对话页（music 页已重做为对话页），回到空闲再自动回待机页。
+                // 注意：本块已经持有 DisplayLockGuard，esp_lvgl_port 的锁虽然是递归锁，
+                // 但这里仍直接改 display_mode_ + 调用无锁版 ApplyDisplayMode()，
+                // 避免重复加锁/解锁的开销与歧义。
+                {
+                    const bool needs_attention = (ds == kDeviceStateWifiConfiguring ||
+                                                  ds == kDeviceStateActivating ||
+                                                  ds == kDeviceStateFatalError);
+                    if ((in_audio_session || needs_attention) && !pomo_running) {
+                        if (self->display_mode_ != MODE_MUSIC) {
+                            self->display_mode_ = MODE_MUSIC;
+                            self->auto_chat_page_ = true;
+                            self->ApplyDisplayMode();
+                            ESP_LOGI(TAG, "对话开始（状态 %d），自动切换到对话页", static_cast<int>(ds));
+                        }
+                        // 新一轮聆听开始时清掉上一轮历史（缓冲 + 滚动位置一起复位）
+                        if (ds == kDeviceStateListening) {
+                            self->ResetChatHistoryInternal();
+                        }
+                    } else if (ds == kDeviceStateIdle && self->auto_chat_page_) {
+                        // 番茄钟在跑 / 音乐在播时不要抢页面
+                        if (!pomo_running && !app.IsMusicPlaying()) {
+                            self->display_mode_ = MODE_WEATHER;
+                            self->ApplyDisplayMode();
+                            ESP_LOGI(TAG, "对话结束，自动返回待机页");
+                        }
+                        self->auto_chat_page_ = false;
+                    }
+                }
+
                 last_ds = ds;
+            }
+
+            // 7. 对话页慢速滚动驱动（1 行 / 秒）
+            //    - 有被节流挡住的更新：先补渲染一次；
+            //    - 否则仅在对话页可见、且正文确实溢出可视区时才滚一行；
+            //    - 内容不溢出时完全不产生刷屏，避免 RLCD 无谓闪烁。
+            if (self->chat_dirty_) {
+                self->RenderChatHistory(false);
+            } else if (self->IsMusicMode()) {
+                self->StepChatScroll();
             }
         }  // DisplayLockGuard 自动释放
 

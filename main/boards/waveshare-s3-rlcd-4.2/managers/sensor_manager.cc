@@ -45,7 +45,9 @@ void SensorManager::init(i2c_master_bus_handle_t bus_handle) {
     // 启动时从硬件 RTC 恢复系统时间
     // 这样即使没有网络，系统也能显示上次同步的时间
     // 注意：RTC 存的是本地时间（CST+8），mktime 会根据已设置的时区转成 epoch
-    struct tm ti;
+    struct tm ti = {};          // 必须零初始化：getRtcTime 不填 tm_isdst，
+                                // 栈上垃圾值进 mktime() 是未定义行为
+    ti.tm_isdst = 0;            // 中国无夏令时
     getRtcTime(&ti);
     time_t t = mktime(&ti);
     if (t > 1700000000) { // 检查 RTC 是否有有效时间（2023年以后）
@@ -132,6 +134,7 @@ void SensorManager::getRtcTime(struct tm *timeinfo) {
     uint8_t buf[7];
     uint8_t reg = 0x04;
     if (i2c_master_transmit_receive(pcf85063_handle_, &reg, 1, buf, 7, pdMS_TO_TICKS(100)) == ESP_OK) {
+        timeinfo->tm_isdst = 0;   // 中国无夏令时；调用方若未零初始化也不会把垃圾值带进 mktime
         timeinfo->tm_sec  = bcd2dec(buf[0] & 0x7F);
         timeinfo->tm_min  = bcd2dec(buf[1] & 0x7F);
         timeinfo->tm_hour = bcd2dec(buf[2] & 0x3F);

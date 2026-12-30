@@ -21,6 +21,7 @@
 #include <freertos/task.h>
 #include <esp_log.h>
 #include <esp_err.h>
+#include <esp_heap_caps.h>
 #include "custom_lcd_display.h"
 #include "lcd_display.h"
 #include "esp_lvgl_port.h"
@@ -89,7 +90,13 @@ CustomLcdDisplay::CustomLcdDisplay(esp_lcd_panel_io_handle_t panel_io,
 
     lvgl_port_unlock();
     if (display_ == nullptr) {
-        ESP_LOGE(TAG, "显示初始化失败");
+        // 这条 return 会让所有 UI 控件都不被创建（三页全隐藏 -> 屏幕纯白），
+        // 且不会崩溃、不会触发 WDT。必须把失败原因（内部堆余量）打进日志，
+        // 否则现场只能看到“黑屏/白屏 + 后端正常”，无法二分定位。
+        ESP_LOGE(TAG, "显示初始化失败: lv_display_create 返回 NULL, 内部空闲堆=%uKB 内部最大块=%uKB PSRAM空闲=%uKB",
+                 (unsigned)(heap_caps_get_free_size(MALLOC_CAP_INTERNAL) / 1024),
+                 (unsigned)(heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL) / 1024),
+                 (unsigned)(heap_caps_get_free_size(MALLOC_CAP_SPIRAM) / 1024));
         return;
     }
 
@@ -101,10 +108,23 @@ CustomLcdDisplay::CustomLcdDisplay(esp_lcd_panel_io_handle_t panel_io,
     // 告诉显示框架：当前自定义 UI 已经初始化完成
     // 否则基类的 SetStatus/ShowNotification 会一直误判为“UI 未准备好”
     setup_ui_called_ = true;
+    // 基类的 chat_message_label_ 指向对话页正文（必须在 SetupMusicUI 之后赋值）
+    chat_message_label_ = music_chat_status_label_;
     ApplyDisplayMode();
 
     // 5. 启动时从 NVS 加载上次保存的备忘录
     LoadMemoFromNvs();
+
+    // 6. 上电强制刷一帧（止血 + 自检锚点）
+    //    只要这行日志出现而屏幕仍无任何变化，就能把问题锁定在 RLCD 刷屏通路
+    //    （SPI / GRAM 窗口 / 对比度），而不是 LVGL 侧的 UI 树。
+    lvgl_port_lock(0);
+    lv_obj_invalidate(lv_screen_active());
+    lv_refr_now(display_);
+    lvgl_port_unlock();
+    ESP_LOGI(TAG, "首帧强制刷新完成: mode=%d weather=%p music=%p pomo=%p",
+             static_cast<int>(display_mode_), (void*)weather_page_,
+             (void*)music_page_, (void*)pomodoro_page_);
 }
 
 CustomLcdDisplay::~CustomLcdDisplay() {
@@ -180,65 +200,274 @@ void CustomLcdDisplay::RefreshMemoDisplay() {
     RefreshMemoDisplayInternal();
 }
 
+// ===== AI 文本规范化 =====
+//
+// 服务端下发的 TTS/STT 文本常见两类问题，直接丢给 LVGL 会表现为
+// “英文挤成一团、标点后没有空格、换行位置怪异”（见问题3）：
+//   "Yes,I can hear you clearly!Let's speak English then.What would you like"
+// 这里做两件事：
+//   1. 折叠连续空白（\r\n / 多个空格），去掉首尾空白；
+//   2. 英文标点后如果紧跟 ASCII 字母，补一个空格。
+//      只在“下一个字符是 ASCII 字母”时补，因此：
+//        - 中文（多字节）之间不会被塞空洞；
+//        - "3.5" 这类小数不会被拆开。
+static std::string NormalizeChatText(const char* src) {
+    std::string out;
+    if (src == nullptr) {
+        return out;
+    }
+    const size_t n = strlen(src);
+    out.reserve(n + 16);
+
+    bool pending_space = false;
+    for (size_t i = 0; i < n; i++) {
+        char c = src[i];
+        if (c == ' ' || c == '\t' || c == '\r') {
+            pending_space = !out.empty();
+            continue;
+        }
+        if (c == '\n') {
+            out.push_back('\n');
+            pending_space = false;
+            continue;
+        }
+        if (pending_space) {
+            out.push_back(' ');
+            pending_space = false;
+        }
+        out.push_back(c);
+
+        if (c == ',' || c == ';' || c == ':' || c == '!' || c == '?' || c == '.') {
+            if (i + 1 < n) {
+                unsigned char nx = static_cast<unsigned char>(src[i + 1]);
+                if ((nx >= 'A' && nx <= 'Z') || (nx >= 'a' && nx <= 'z')) {
+                    pending_space = true;
+                }
+            }
+        }
+    }
+
+    while (!out.empty() &&
+           (out.back() == ' ' || out.back() == '\n' || out.back() == '\t' || out.back() == '\r')) {
+        out.pop_back();
+    }
+    return out;
+}
+
+// 写入正文标签；如果给了滚动容器，则刷新布局后滚到底部，
+// 保证长回答的最后一行不会被容器下沿裁掉（见问题3“底部被裁切”）。
+void CustomLcdDisplay::UpdateConversationLabel(lv_obj_t* label, lv_obj_t* scroll, const std::string& text) {
+    if (label == nullptr) {
+        return;
+    }
+    lv_label_set_long_mode(label, LV_LABEL_LONG_WRAP);
+    lv_label_set_text(label, text.c_str());
+    if (scroll != nullptr) {
+        // 只在对话页真正可见时才做同步布局：
+        // application.cc 在启动极早期就会调 SetChatMessage()，
+        // 那时强制 lv_obj_update_layout() 会从 app 任务触发一次同步渲染 + 全帧 SPI，
+        // 属于“画面还没起来就先抢渲染”的风险点。页面不可见时直接跳过即可。
+        if (lv_obj_is_visible(scroll)) {
+            lv_obj_update_layout(scroll);
+        }
+        lv_obj_scroll_to_y(scroll, LV_COORD_MAX, LV_ANIM_OFF);
+    }
+}
+
+// ===== 对话页：历史累积 + 节流渲染 + 慢速滚动 =====
+//
+// 设计要点（针对 400x300 1-bit RLCD：每次 label 变化 = 一次全帧 SPI 推送）
+//   1. SetChatMessage 不再直接覆写 label，而是把 (role, text) 追加进 chat_history_；
+//   2. 真正的 lv_label_set_text 由 kChatRenderMinMs 节流，流式高频回包会被合并；
+//   3. 溢出部分交给 DataUpdateTask 的 1 秒节拍做“一行一步”慢速滚动，
+//      既能边听边读历史，也不会出现逐帧抖动；
+//   4. 缓冲区有字符/行数双上限，且一律按整行裁剪 —— 不会切出半个 UTF-8 汉字；
+//   5. 全部调用点都在 DisplayLockGuard 内，LVGL 线程安全由基类锁保证。
+static const char* ChatRolePrefix(const char* role) {
+    if (role == nullptr) return "系统：";
+    if (strcmp(role, "user") == 0) return "我：";
+    if (strcmp(role, "assistant") == 0) return "AI：";
+    return "系统：";
+}
+
+// 按 UTF-8 边界安全截断，最多保留 max_chars 个字符
+static std::string Utf8Truncate(const std::string& s, size_t max_chars) {
+    size_t cut = 0;
+    size_t chars = 0;
+    while (cut < s.size() && chars < max_chars) {
+        unsigned char c = static_cast<unsigned char>(s[cut]);
+        size_t step = 1;
+        if      ((c & 0x80) == 0x00) step = 1;
+        else if ((c & 0xE0) == 0xC0) step = 2;
+        else if ((c & 0xF0) == 0xE0) step = 3;
+        else if ((c & 0xF8) == 0xF0) step = 4;
+        else step = 1;   // 非法续字节，按 1 处理避免死循环
+        if (cut + step > s.size()) break;
+        cut += step;
+        ++chars;
+    }
+    return s.substr(0, cut);
+}
+
+void CustomLcdDisplay::AppendChatLine(const char* role, const std::string& text) {
+    if (music_chat_status_label_ == nullptr) {
+        return;   // 对话页未创建，直接放弃（待机页有自己的分支）
+    }
+
+    std::string line(ChatRolePrefix(role));
+    line += Utf8Truncate(text, kChatMaxMsgChars);
+
+    if (!chat_history_.empty()) {
+        chat_history_ += "\n";
+    }
+    chat_history_ += line;
+
+    // 行数上限：从最旧的一行开始丢
+    int lines = 1;
+    for (char ch : chat_history_) {
+        if (ch == '\n') ++lines;
+    }
+    while (lines > kChatMaxLines) {
+        size_t nl = chat_history_.find('\n');
+        if (nl == std::string::npos) break;
+        chat_history_.erase(0, nl + 1);
+        --lines;
+    }
+    // 字节上限：同样按整行丢，保证不会截出半个汉字
+    while (chat_history_.size() > kChatMaxChars) {
+        size_t nl = chat_history_.find('\n');
+        if (nl == std::string::npos) {
+            chat_history_.erase(0, chat_history_.size() - kChatMaxChars);
+            break;
+        }
+        chat_history_.erase(0, nl + 1);
+    }
+
+    chat_dirty_ = true;
+
+    // 节流：距上次真实渲染足够久就立刻渲染，否则等 DataUpdateTask 的下一拍
+    uint32_t now = xTaskGetTickCount() * portTICK_PERIOD_MS;
+    if (chat_last_render_ms_ == 0 || (now - chat_last_render_ms_) >= kChatRenderMinMs) {
+        RenderChatHistory(false);
+    }
+}
+
+void CustomLcdDisplay::RenderChatHistory(bool jump_to_bottom) {
+    if (music_chat_status_label_ == nullptr) {
+        return;
+    }
+    lv_label_set_long_mode(music_chat_status_label_, LV_LABEL_LONG_WRAP);
+    lv_label_set_text(music_chat_status_label_, chat_history_.c_str());
+    chat_dirty_ = false;
+    chat_last_render_ms_ = xTaskGetTickCount() * portTICK_PERIOD_MS;
+
+    if (music_chat_scroll_ != nullptr) {
+        lv_obj_update_layout(music_chat_scroll_);
+        if (jump_to_bottom) {
+            lv_obj_scroll_to_y(music_chat_scroll_, LV_COORD_MAX, LV_ANIM_OFF);
+        } else {
+            lv_obj_scroll_to_y(music_chat_scroll_, chat_scroll_y_, LV_ANIM_OFF);
+        }
+        int y = lv_obj_get_scroll_y(music_chat_scroll_);
+        chat_scroll_y_ = (y > 0) ? y : 0;
+    }
+}
+
+void CustomLcdDisplay::StepChatScroll() {
+    if (music_chat_scroll_ == nullptr || music_chat_status_label_ == nullptr) {
+        return;
+    }
+    // 有被节流挡住的更新，先补渲染
+    if (chat_dirty_) {
+        RenderChatHistory(false);
+        return;
+    }
+    // 内容没有溢出可视区就不滚动，也完全不产生新的刷屏
+    int remain = lv_obj_get_scroll_bottom(music_chat_scroll_);
+    if (remain <= 0) {
+        return;
+    }
+    int step = (remain >= kChatScrollStepPx) ? kChatScrollStepPx : remain;
+    chat_scroll_y_ += step;
+    lv_obj_scroll_to_y(music_chat_scroll_, chat_scroll_y_, LV_ANIM_OFF);
+}
+
+void CustomLcdDisplay::ResetChatHistoryInternal() {
+    chat_history_.clear();
+    chat_dirty_ = false;
+    chat_scroll_y_ = 0;
+    if (music_chat_status_label_ != nullptr) {
+        lv_label_set_text(music_chat_status_label_, "");
+    }
+    if (music_chat_scroll_ != nullptr) {
+        lv_obj_scroll_to_y(music_chat_scroll_, 0, LV_ANIM_OFF);
+    }
+}
+
 // ===== AI 消息适配（重写小智的方法，只更新左下角卡片）=====
 
 void CustomLcdDisplay::SetChatMessage(const char* role, const char* content) {
     DisplayLockGuard lock(this);
-    if (chat_status_label_ == nullptr && music_chat_status_label_ == nullptr) return;
+    if (chat_status_label_ == nullptr && music_chat_status_label_ == nullptr && pomo_chat_status_label_ == nullptr) return;
     if (!content || strlen(content) == 0) return;
 
-    // 停止可能正在运行的滚动动画（系统信息或之前的 AI 滚动）
-    lv_anim_delete(chat_status_label_, nullptr);
-    
-    // 停止系统信息滚动，恢复 DataUpdateTask 更新
-    SetShowingSystemInfo(false);
-    
-    // 设置文本内容
-    lv_label_set_text(chat_status_label_, content);
-    lv_label_set_long_mode(chat_status_label_, LV_LABEL_LONG_WRAP);
-    
-    // 先恢复居中对齐（正常模式），计算内容高度
-    lv_obj_align(chat_status_label_, LV_ALIGN_LEFT_MID, 64 + 20, 0);
-    
-    // 检查内容是否超出父容器（chat_inner）的可见高度
-    lv_obj_update_layout(chat_status_label_);
-    int label_h = lv_obj_get_height(chat_status_label_);
-    // 从父容器动态获取高度，不硬编码（父容器是 chat_inner）
-    lv_obj_t *parent = lv_obj_get_parent(chat_status_label_);
-    int visible_h = parent ? lv_obj_get_content_height(parent) : 108;
-    
-    if (label_h > visible_h) {
-        // 超长内容：切换到 TOP_LEFT 绝对定位后启用滚动
-        // （和鱼咬尾同理，LEFT_MID 对齐会干扰动画的 set_y）
-        const int text_x = 64 + 20;
-        lv_obj_align(chat_status_label_, LV_ALIGN_TOP_LEFT, text_x, 0);
+    const std::string text = NormalizeChatText(content);
+    if (text.empty()) return;
+
+    // 有新消息说明设备正在交互，退出省电模式
+    NotifyUserActivity();
+
+    // 【核心修复】：单独包裹天气页的 AI 对话控件，防止因为它被隐藏而引发空指针死锁
+    if (chat_status_label_ != nullptr) {
+        // 停止可能正在运行的滚动动画（系统信息或之前的 AI 滚动）
+        lv_anim_delete(chat_status_label_, nullptr);
         
-        lv_anim_t a;
-        lv_anim_init(&a);
-        lv_anim_set_var(&a, chat_status_label_);
-        lv_anim_set_values(&a, 0, -(label_h - visible_h));  // 从顶部滚到底部
-        lv_anim_set_delay(&a, 1500);  // 开始前停顿 1.5 秒
-        lv_anim_set_duration(&a, (label_h - visible_h) * 50);  // 速度：每像素 50ms
-        lv_anim_set_repeat_count(&a, LV_ANIM_REPEAT_INFINITE);
-        lv_anim_set_repeat_delay(&a, 2000);  // 滚完后暂停 2 秒再重新开始
-        lv_anim_set_exec_cb(&a, [](void *obj, int32_t v) {
-            lv_obj_set_y((lv_obj_t *)obj, v);
-        });
-        lv_anim_start(&a);
+        // 停止系统信息滚动，恢复 DataUpdateTask 更新
+        SetShowingSystemInfo(false);
         
-        ESP_LOGI("CustomLcdDisplay", "AI 回答过长（%dpx > %dpx），启用慢速滚动", label_h, visible_h);
+        // 设置文本内容
+        lv_label_set_text(chat_status_label_, text.c_str());
+        lv_label_set_long_mode(chat_status_label_, LV_LABEL_LONG_WRAP);
+        
+        // 先恢复居中对齐（正常模式），计算内容高度
+        lv_obj_align(chat_status_label_, LV_ALIGN_LEFT_MID, 64 + 20, 0);
+        
+        // 检查内容是否超出父容器（chat_inner）的可见高度
+        lv_obj_update_layout(chat_status_label_);
+        int label_h = lv_obj_get_height(chat_status_label_);
+        
+        lv_obj_t *parent = lv_obj_get_parent(chat_status_label_);
+        int visible_h = parent ? lv_obj_get_content_height(parent) : 108;
+        
+        if (label_h > visible_h) {
+            // 超长内容：切换到 TOP_LEFT 绝对定位后启用滚动
+            const int text_x = 64 + 20;
+            lv_obj_align(chat_status_label_, LV_ALIGN_TOP_LEFT, text_x, 0);
+            
+            lv_anim_t a;
+            lv_anim_init(&a);
+            lv_anim_set_var(&a, chat_status_label_);
+            lv_anim_set_values(&a, 0, -(label_h - visible_h));  // 从顶部滚到底部
+            lv_anim_set_delay(&a, 1500);  // 开始前停顿 1.5 秒
+            lv_anim_set_duration(&a, (label_h - visible_h) * 50);  // 速度：每像素 50ms
+            lv_anim_set_repeat_count(&a, LV_ANIM_REPEAT_INFINITE);
+            lv_anim_set_repeat_delay(&a, 2000);  // 滚完后暂停 2 秒再重新开始
+            lv_anim_set_exec_cb(&a, [](void *obj, int32_t v) {
+                lv_obj_set_y((lv_obj_t *)obj, v);
+            });
+            lv_anim_start(&a);
+            
+            ESP_LOGI("CustomLcdDisplay", "AI 回答过长（%dpx > %dpx），启用慢速滚动", label_h, visible_h);
+        }
+    } else {
+        // 即便控件不存在，也需要复位标志位，保障后台其他更新任务不卡顿
+        SetShowingSystemInfo(false);
     }
 
-    // 音乐页同步显示 AI 文案
-    if (music_chat_status_label_) {
-        lv_label_set_long_mode(music_chat_status_label_, LV_LABEL_LONG_WRAP);
-        lv_label_set_text(music_chat_status_label_, content);
-    }
-    // 番茄钟页同步显示 AI 文案
-    if (pomo_chat_status_label_) {
-        lv_label_set_long_mode(pomo_chat_status_label_, LV_LABEL_LONG_WRAP);
-        lv_label_set_text(pomo_chat_status_label_, content);
-    }
+    // 对话页：累积进历史缓冲 + 节流渲染（不再逐条覆写、不再瞬间跳到底部）
+    AppendChatLine(role, text);
+    // 番茄钟页仍是单条状态文案，直接更新
+    UpdateConversationLabel(pomo_chat_status_label_, nullptr, text);
 }
 
 void CustomLcdDisplay::SetEmotion(const char* emotion) {
@@ -284,38 +513,57 @@ void CustomLcdDisplay::SetEmotion(const char* emotion) {
         lv_label_set_text(pomo_emotion_label_, text);
     }
     
-    // 2. 尝试加载小智自带的 emoji 图片（天气页 + 音乐页 + 番茄钟页同步更新）
-    if (current_theme_) {
-        auto emoji_collection = static_cast<LvglTheme*>(current_theme_)->emoji_collection();
-        auto image = emoji_collection ? emoji_collection->GetEmojiImage(emotion) : nullptr;
-        bool has_image = (image && !image->IsGif());
-        
-        // 天气页 emoji
-        if (emotion_img_) {
-            if (has_image) {
-                lv_image_set_src(emotion_img_, image->image_dsc());
-                lv_obj_remove_flag(emotion_img_, LV_OBJ_FLAG_HIDDEN);
-            } else {
-                lv_obj_add_flag(emotion_img_, LV_OBJ_FLAG_HIDDEN);
+    // 2. 加载表情图片（待机页 + 对话页 + 番茄钟页同步更新）
+    //    优先用主题（assets 资源包）里的 emoji；取不到时回退到固件内置的 Twemoji64
+    //    （xiaozhi-fonts 组件里已编译进 flash，不依赖 assets 分区是否打包 emoji）。
+    //    旧实现只在 current_theme_ 非空时取图，而 assets 包不含 emoji 时
+    //    emoji_collection() 返回 nullptr -> 表情永远不显示，
+    //    这就是对话界面看不到笑脸的根因。
+    const LvglImage* image = nullptr;
+    if (emotion != nullptr) {
+        if (current_theme_) {
+            auto emoji_collection = static_cast<LvglTheme*>(current_theme_)->emoji_collection();
+            if (emoji_collection) {
+                image = emoji_collection->GetEmojiImage(emotion);
             }
         }
-        // 音乐页 emoji（同步显示相同的表情图片）
-        if (music_emotion_img_) {
-            if (has_image) {
-                lv_image_set_src(music_emotion_img_, image->image_dsc());
-                lv_obj_remove_flag(music_emotion_img_, LV_OBJ_FLAG_HIDDEN);
-            } else {
-                lv_obj_add_flag(music_emotion_img_, LV_OBJ_FLAG_HIDDEN);
-            }
+        static Twemoji64 builtin_emoji;   // 懒加载，只构造一次
+        if (image == nullptr) {
+            image = builtin_emoji.GetEmojiImage(emotion);
         }
-        // 番茄钟页 emoji
-        if (pomo_emotion_img_) {
-            if (has_image) {
-                lv_image_set_src(pomo_emotion_img_, image->image_dsc());
-                lv_obj_remove_flag(pomo_emotion_img_, LV_OBJ_FLAG_HIDDEN);
-            } else {
-                lv_obj_add_flag(pomo_emotion_img_, LV_OBJ_FLAG_HIDDEN);
-            }
+        // 未知情绪（如 microchip_ai）也给一张脸，保证对话页顶部始终有表情图标
+        if (image == nullptr) {
+            image = builtin_emoji.GetEmojiImage("neutral");
+        }
+    }
+    const bool has_image = (image != nullptr && !image->IsGif());
+    const lv_image_dsc_t* image_dsc = has_image ? image->image_dsc() : nullptr;
+
+    // 待机页 emoji
+    if (emotion_img_) {
+        if (has_image) {
+            lv_image_set_src(emotion_img_, image_dsc);
+            lv_obj_remove_flag(emotion_img_, LV_OBJ_FLAG_HIDDEN);
+        } else {
+            lv_obj_add_flag(emotion_img_, LV_OBJ_FLAG_HIDDEN);
+        }
+    }
+    // 对话页 emoji（顶部居中，对齐 UI 02）
+    if (music_emotion_img_) {
+        if (has_image) {
+            lv_image_set_src(music_emotion_img_, image_dsc);
+            lv_obj_remove_flag(music_emotion_img_, LV_OBJ_FLAG_HIDDEN);
+        } else {
+            lv_obj_add_flag(music_emotion_img_, LV_OBJ_FLAG_HIDDEN);
+        }
+    }
+    // 番茄钟页 emoji
+    if (pomo_emotion_img_) {
+        if (has_image) {
+            lv_image_set_src(pomo_emotion_img_, image_dsc);
+            lv_obj_remove_flag(pomo_emotion_img_, LV_OBJ_FLAG_HIDDEN);
+        } else {
+            lv_obj_add_flag(pomo_emotion_img_, LV_OBJ_FLAG_HIDDEN);
         }
     }
 }
@@ -323,7 +571,8 @@ void CustomLcdDisplay::SetEmotion(const char* emotion) {
 void CustomLcdDisplay::ClearChatMessages() {
     DisplayLockGuard lock(this);
     if (chat_status_label_) lv_label_set_text(chat_status_label_, "");
-    if (music_chat_status_label_) lv_label_set_text(music_chat_status_label_, "");
+    // 对话页：连同历史缓冲与滚动位置一起复位（否则脏缓冲会在下一拍又被渲染出来）
+    ResetChatHistoryInternal();
     if (pomo_chat_status_label_) lv_label_set_text(pomo_chat_status_label_, "");
     // 表情不清除，保持常驻
 }
@@ -349,6 +598,15 @@ void CustomLcdDisplay::SetTheme(Theme* theme) {
 }
 
 void CustomLcdDisplay::ApplyDisplayMode() {
+    // 切页即置脏：DataUpdateTask 用“值没变就不写 label”的去抖来减少刷屏，
+    // 但去抖缓存是全局的，新页面的控件还是初始占位值（--%、空电池图标）。
+    // 这里把缓存清空，下一轮（<=1s）就会把真实电量/WiFi/天气/时间刷到新页。
+    shown_battery_level_ = -1;
+    shown_battery_icon_ = -1;
+    shown_wifi_state_ = -1;
+    shown_weather_text_.clear();
+    last_min_ = -1;
+
     // 先隐藏所有页面
     if (weather_page_) lv_obj_add_flag(weather_page_, LV_OBJ_FLAG_HIDDEN);
     if (music_page_) lv_obj_add_flag(music_page_, LV_OBJ_FLAG_HIDDEN);
@@ -370,6 +628,9 @@ void CustomLcdDisplay::ApplyDisplayMode() {
 
 void CustomLcdDisplay::CycleDisplayMode() {
     DisplayLockGuard lock(this);
+    // 用户手动切页 = 显式意图，取消“对话结束后自动回待机”的待办，
+    // 否则下一轮空闲就会把用户手动选的页面抢回去。
+    auto_chat_page_ = false;
     // 三页循环：天气 → 音乐 → 番茄钟 → 天气
     switch (display_mode_) {
         case MODE_WEATHER:  display_mode_ = MODE_MUSIC; break;
@@ -473,6 +734,7 @@ void CustomLcdDisplay::SwitchToMusicPage() {
 
 void CustomLcdDisplay::SwitchToWeatherPage() {
     DisplayLockGuard lock(this);
+    auto_chat_page_ = false;   // 显式回到待机页，取消自动回退待办
     if (display_mode_ != MODE_WEATHER) {
         display_mode_ = MODE_WEATHER;
         ApplyDisplayMode();
@@ -484,6 +746,7 @@ void CustomLcdDisplay::SwitchToWeatherPage() {
 
 void CustomLcdDisplay::SwitchToPomodoroPage() {
     DisplayLockGuard lock(this);
+    auto_chat_page_ = false;   // 番茄钟页面由用户/工具显式控制，不被对话自动切页抢回
     if (display_mode_ != MODE_POMODORO) {
         display_mode_ = MODE_POMODORO;
         ApplyDisplayMode();

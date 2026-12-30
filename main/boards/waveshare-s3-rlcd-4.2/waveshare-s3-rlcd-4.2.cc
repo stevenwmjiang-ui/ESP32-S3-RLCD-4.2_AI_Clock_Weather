@@ -338,6 +338,42 @@ private:
                 ESP_LOGI(TAG, "AI写入天气成功: %s %s %s°C", city.c_str(), text.c_str(), temp.c_str());
                 return std::string("天气已更新：") + city + " " + text + " " + temp + "°C";
             });
+
+        // ===== 天气城市切换（写入 NVS，重启仍生效）=====
+        mcp_server.AddTool("self.weather.location",
+            "Change the city used for the on-device weather display. Coordinates are persisted to NVS and survive reboot.\n"
+            "Use when user says: '把天气城市改成北京', '天气定位换成上海', 'change weather city to Guangzhou'.\n"
+            "Args:\n"
+            "  `city`: display name, e.g. '深圳'\n"
+            "  `latitude`: decimal degrees as text, e.g. '22.5431'\n"
+            "  `longitude`: decimal degrees as text, e.g. '114.0579'\n"
+            "You MUST supply real coordinates for that city. Examples:\n"
+            "  Shenzhen 22.5431/114.0579, Beijing 39.9042/116.4074,\n"
+            "  Shanghai 31.2304/121.4737, Guangzhou 23.1291/113.2644,\n"
+            "  Hangzhou 30.2741/120.1551, Chengdu 30.5728/104.0668",
+            PropertyList({
+                Property("city", kPropertyTypeString),
+                Property("latitude", kPropertyTypeString),
+                Property("longitude", kPropertyTypeString)
+            }),
+            [this](const PropertyList& properties) -> ReturnValue {
+                auto city = properties["city"].value<std::string>();
+                auto lat = properties["latitude"].value<std::string>();
+                auto lon = properties["longitude"].value<std::string>();
+
+                if (!WeatherManager::getInstance().setLocation(city, lat, lon)) {
+                    return std::string("设置失败：latitude/longitude 必须是十进制度数文本，"
+                                       "例如 latitude=22.5431、longitude=114.0579");
+                }
+                // 绝不能在 MCP 回调里同步发 HTTPS（会阻塞主循环与语音链路），
+                // 这里只置刷新标志，由 DataUpdateTask 在“连续 idle”窗口立刻去拉。
+                WeatherManager::getInstance().requestRefresh();
+                if (display_) {
+                    display_->NotifyUserActivity();
+                }
+                ESP_LOGI(TAG, "天气城市已切换为 %s (%s, %s)", city.c_str(), lat.c_str(), lon.c_str());
+                return std::string("天气城市已改为") + city + "，稍后自动刷新";
+            });
         
         // ===== 配网工具 =====
         mcp_server.AddTool("self.disp.network", "重新配网", PropertyList(),

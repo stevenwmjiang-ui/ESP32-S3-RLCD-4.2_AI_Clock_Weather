@@ -189,18 +189,17 @@ esp_err_t Ota::CheckVersion() {
     cJSON *server_time = cJSON_GetObjectItem(root, "server_time");
     if (cJSON_IsObject(server_time)) {
         cJSON *timestamp = cJSON_GetObjectItem(server_time, "timestamp");
-        cJSON *timezone_offset = cJSON_GetObjectItem(server_time, "timezone_offset");
         
         if (cJSON_IsNumber(timestamp)) {
-            // 设置系统时间
+            // ⚠️ settimeofday() 按 POSIX 语义接收的是 **UTC epoch**。
+            // 旧实现在这里把 server_time.timezone_offset(+480 分钟) 加进了 epoch，
+            // 之后 localtime_r() 又按 TZ=CST-8 再加一次 → 每次开机约 8.6s 起
+            // 系统时间偏 +8 小时（日志表现：时间已更新 17:34，NTP 成功后才回到 09:34）。
+            // 时区只影响“怎么显示”，绝不能写进 epoch，所以这里不再读取
+            // timezone_offset；需要本地偏移的调用方请自行用 TZ 处理。
             struct timeval tv;
             double ts = timestamp->valuedouble;
-            
-            // 如果有时区偏移，计算本地时间
-            if (cJSON_IsNumber(timezone_offset)) {
-                ts += (timezone_offset->valueint * 60 * 1000); // 转换分钟为毫秒
-            }
-            
+
             tv.tv_sec = (time_t)(ts / 1000);  // 转换毫秒为秒
             tv.tv_usec = (suseconds_t)((long long)ts % 1000) * 1000;  // 剩余的毫秒转换为微秒
             settimeofday(&tv, NULL);
