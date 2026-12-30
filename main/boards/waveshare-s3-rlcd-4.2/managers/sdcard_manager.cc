@@ -9,6 +9,9 @@ bool SdcardManager::init(int clk, int cmd, int d0) {
         ESP_LOGW(TAG, "SD 卡已挂载，跳过重复初始化");
         return true;
     }
+    pins_[0] = clk;
+    pins_[1] = cmd;
+    pins_[2] = d0;
 
     // 挂载配置
     esp_vfs_fat_sdmmc_mount_config_t mount_config = {};
@@ -43,6 +46,25 @@ bool SdcardManager::init(int clk, int cmd, int d0) {
     ESP_LOGI(TAG, "SD 卡挂载成功，挂载点: %s", mount_point_);
 
     return true;
+}
+
+bool SdcardManager::ensureMounted() {
+    if (mounted_) {
+        return true;
+    }
+    // 开机时没插卡 -> 卡是后来才插的，这里用同样的引脚再挂一次
+    ESP_LOGI(TAG, "SD 卡尚未挂载，尝试重新挂载...");
+    return init(pins_[0], pins_[1], pins_[2]);
+}
+
+bool SdcardManager::remount(int clk, int cmd, int d0) {
+    if (mounted_ && card_) {
+        esp_vfs_fat_sdcard_unmount(mount_point_, card_);
+        card_ = nullptr;
+        mounted_ = false;
+        ESP_LOGI(TAG, "已卸载，准备重新挂载");
+    }
+    return init(clk, cmd, d0);
 }
 
 SdcardManager::~SdcardManager() {

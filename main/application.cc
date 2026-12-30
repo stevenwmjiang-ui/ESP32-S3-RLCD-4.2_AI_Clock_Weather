@@ -11,6 +11,7 @@
 #include "settings.h"
 
 #include <cstring>
+#include <cstdio>
 #include <algorithm>
 #include <cctype>
 #include <esp_log.h>
@@ -172,6 +173,107 @@ struct MusicSearchArgs {
     Application* app = nullptr;
     std::string keyword;
     int candidates = 6;
+};
+
+// ===== 音乐取流抽象：在线 HTTP 流 / 本地 SD 卡文件 =====
+//
+// 解码、声道/重采样、歌词对齐、队列续播、对话页覆盖层全部共用同一套，
+// 唯一区别是"字节从哪来"。这样 SD 卡曲目天然就获得 next / prev / 自动续播 /
+// 状态查询，不必再维护第二套播放任务（白噪音那份独立解码循环就是重复代码的来源）。
+enum class MusicOpenResult : int {
+    kOk = 0,
+    kConnectFailed,   // 连不上 / 文件打不开
+    kBadStatus,       // HTTP 状态码非 200
+};
+
+class MusicStream {
+public:
+    virtual ~MusicStream() = default;
+    virtual MusicOpenResult Open() = 0;
+    virtual int Read(uint8_t* buf, size_t len) = 0;   // >0 字节数，0 见 ZeroMeansEof，-1 出错
+    virtual bool ZeroMeansEof() const = 0;            // 本地文件读到 0 就是真读完
+    virtual const char* Kind() const = 0;
+};
+
+// 以 '/' 开头，或带 file:// 前缀，都视为本地路径
+inline bool IsLocalMusicPath(const std::string& p) {
+    if (p.rfind("file://", 0) == 0) {
+        return true;
+    }
+    return !p.empty() && p[0] == '/';
+}
+
+inline std::string NormalizeMusicPath(const std::string& p) {
+    if (p.rfind("file://", 0) == 0) {
+        return p.substr(7);
+    }
+    return p;
+}
+
+class FileMusicStream : public MusicStream {
+public:
+    explicit FileMusicStream(std::string path) : path_(std::move(path)) {}
+    ~FileMusicStream() override { Close(); }
+
+    MusicOpenResult Open() override {
+        fp_ = fopen(path_.c_str(), "rb");
+        return fp_ != nullptr ? MusicOpenResult::kOk : MusicOpenResult::kConnectFailed;
+    }
+    int Read(uint8_t* buf, size_t len) override {
+        if (fp_ == nullptr) {
+            return -1;
+        }
+        size_t n = fread(buf, 1, len, fp_);
+        if (n == 0) {
+            return ferror(fp_) != 0 ? -1 : 0;
+        }
+        clearerr(fp_);
+        return static_cast<int>(n);
+    }
+    bool ZeroMeansEof() const override { return true; }
+    const char* Kind() const override { return "file"; }
+
+private:
+    void Close() {
+        if (fp_ != nullptr) {
+            fclose(fp_);
+            fp_ = nullptr;
+        }
+    }
+    FILE* fp_ = nullptr;
+    std::string path_;
+};
+
+class HttpMusicStream : public MusicStream {
+public:
+    HttpMusicStream(NetworkInterface* network, std::string url)
+        : url_(std::move(url)), http_(network->CreateHttp(3)) {}
+    ~HttpMusicStream() override { Close(); }
+
+    MusicOpenResult Open() override {
+        if (!http_) {
+            return MusicOpenResult::kConnectFailed;
+        }
+        http_->SetHeader("User-Agent", SystemInfo::GetUserAgent());
+        if (!http_->Open("GET", url_)) {
+            return MusicOpenResult::kConnectFailed;
+        }
+        return http_->GetStatusCode() == 200 ? MusicOpenResult::kOk : MusicOpenResult::kBadStatus;
+    }
+    int Read(uint8_t* buf, size_t len) override {
+        return http_ ? http_->Read(reinterpret_cast<char*>(buf), len) : -1;
+    }
+    bool ZeroMeansEof() const override { return false; }   // 要容忍网络空读
+    const char* Kind() const override { return "http"; }
+
+private:
+    void Close() {
+        if (http_) {
+            http_->Close();
+        }
+    }
+    std::string url_;
+    std::unique_ptr<Http> http_;
 };
 }  // namespace
 
@@ -1441,9 +1543,12 @@ bool Application::PlayMusicFromUrlInternal(const std::string& url, const std::st
     audio_service_.ResetDecoder();
     audio_service_.SetExternalPlaybackActive(true);
 
-    // 音乐播放走 HTTP 流，不经过 AudioChannel，WiFi 不会自动切高性能
-    // 这里手动关闭省电，避免 MAX_MODEM 休眠导致下载卡顿
-    Board::GetInstance().SetPowerSaveLevel(PowerSaveLevel::PERFORMANCE);
+    // 在线音乐走 HTTP 流，不经过 AudioChannel，WiFi 不会自动切高性能，
+    // 这里手动关闭省电，避免 MODEM 休眠导致下载卡顿。
+    // 本地 SD 卡文件不需要网络，保持原有省电档位（否则白耗电）。
+    if (!IsLocalMusicPath(url)) {
+        Board::GetInstance().SetPowerSaveLevel(PowerSaveLevel::PERFORMANCE);
+    }
 
     {
         std::lock_guard<std::mutex> lock(music_playback_mutex_);
@@ -1622,30 +1727,27 @@ void Application::MusicPlaybackTask(std::string url, std::string title, std::str
     size_t total_read_bytes = 0;
     size_t total_output_samples = 0;
 
-    auto http = network->CreateHttp(3);
+    const bool local_source = IsLocalMusicPath(url);
+    std::unique_ptr<MusicStream> stream = local_source
+        ? std::unique_ptr<MusicStream>(new FileMusicStream(NormalizeMusicPath(url)))
+        : std::unique_ptr<MusicStream>(new HttpMusicStream(network, url));
     do {
-        http->SetHeader("User-Agent", SystemInfo::GetUserAgent());
-
-        if (!http->Open("GET", url)) {
-            ESP_LOGE(TAG, "播放音乐失败：无法打开 URL: %s", url.c_str());
+        const MusicOpenResult opened = stream->Open();
+        if (opened != MusicOpenResult::kOk) {
+            ESP_LOGE(TAG, "播放音乐失败：无法打开%s（%s）: %s",
+                     local_source ? "本地文件" : "URL", stream->Kind(), url.c_str());
             playback_failed = true;
-            Schedule([display]() {
+            Schedule([display, local_source, opened]() {
                 // 音乐页可见时，必须把失败信息写到歌词区，避免用户看不到弹窗。
-                display->SetMusicLyric("播放失败：链接无效或网络异常");
+                const char* msg = "播放失败：链接无效或网络异常";
+                if (local_source) {
+                    msg = "播放失败：找不到该文件";
+                } else if (opened == MusicOpenResult::kBadStatus) {
+                    msg = "播放失败：资源不可用";
+                }
+                display->SetMusicLyric(msg);
                 display->SetMusicProgress(0, 1);
-                display->ShowNotification("音乐播放失败：网络连接异常");
-            });
-            notify_failed = true;
-            break;
-        }
-        if (http->GetStatusCode() != 200) {
-            ESP_LOGE(TAG, "播放音乐失败：HTTP 状态码 %d", http->GetStatusCode());
-            playback_failed = true;
-            Schedule([display]() {
-                // 资源不可用时，同步更新音乐页提示，避免只在通知区显示。
-                display->SetMusicLyric("播放失败：资源不可用");
-                display->SetMusicProgress(0, 1);
-                display->ShowNotification("音乐播放失败：资源不可用");
+                display->ShowNotification(msg);
             });
             notify_failed = true;
             break;
@@ -1691,13 +1793,20 @@ void Application::MusicPlaybackTask(std::string url, std::string title, std::str
         }
 
         while (!stop_music_playback_.load()) {
-            int read_bytes = http->Read(reinterpret_cast<char*>(in_buf), kReadBufSize);
+            int read_bytes = stream->Read(in_buf, kReadBufSize);
             if (read_bytes < 0) {
                 ESP_LOGE(TAG, "读取音乐流失败: %d", read_bytes);
                 playback_failed = true;
                 break;
             }
             if (read_bytes == 0) {
+                // 本地文件读到 0 就是真的结束；HTTP 空读可能是网络抖动，
+                // 要连续 kMaxZeroReads 次（约 3 秒）才判定播完
+                if (stream->ZeroMeansEof()) {
+                    ESP_LOGI(TAG, "本地文件读取完毕");
+                    playback_finished = true;
+                    break;
+                }
                 zero_read_count++;
                 if (zero_read_count >= kMaxZeroReads) {
                     ESP_LOGI(TAG, "音乐流读取结束（连续空读 %d 次）", zero_read_count);
@@ -1875,9 +1984,7 @@ void Application::MusicPlaybackTask(std::string url, std::string title, std::str
         esp_audio_simple_dec_unregister_default();
         esp_audio_dec_unregister_default();
     }
-    if (http) {
-        http->Close();
-    }
+    stream.reset();
     audio_service_.SetExternalPlaybackActive(false);
     // 释放外部音频占用（音乐任务已不再写 codec）
     ReleaseExternalAudio(ExternalAudio::kMusic);

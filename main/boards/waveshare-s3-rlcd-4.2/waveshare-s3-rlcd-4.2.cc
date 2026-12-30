@@ -19,6 +19,7 @@
 #include "managers/sensor_manager.h"
 #include "managers/sdcard_manager.h"
 #include "managers/pomodoro_manager.h"
+#include "managers/sd_music_library.h"
 
 // 声明小智字体（用于系统信息显示时临时切换字体大小）
 LV_FONT_DECLARE(font_puhui_14_1);
@@ -635,6 +636,106 @@ private:
                 if (display_) display_->RefreshMemoDisplay();
                 ESP_LOGI(TAG, "所有备忘已清除");
                 return std::string("所有备忘已清除");
+            });
+
+        // ===== TF 卡本地音乐（P1）=====
+        // 播放/队列/切歌/停止/状态全部复用 self.music.* 那一套：
+        // SdMusicLibrary 给出 /sdcard/... 路径，播放任务识别为本地文件源，
+        // 因此 next / prev / stop / status 对卡里的歌同样生效。
+
+        mcp_server.AddTool("self.sd_music.list",
+            "List what is stored on the inserted TF (microSD) card: track count and the first track names. "
+            "Use when the user asks '卡里有什么歌', 'TF 卡里有多少首歌', '看看本地歌单'.",
+            PropertyList(),
+            [](const PropertyList&) -> ReturnValue {
+                auto& lib = SdMusicLibrary::getInstance();
+                std::string status = lib.statusText();
+                if (lib.count() == 0) {
+                    return status;
+                }
+                std::string out = status + "。曲目：";
+                int shown = 0;
+                for (const auto& t : lib.tracks()) {
+                    if (shown >= 10) {
+                        out += " …";
+                        break;
+                    }
+                    if (shown > 0) {
+                        out += "；";
+                    }
+                    out += t.artist.empty() ? t.title : (t.artist + " - " + t.title);
+                    ++shown;
+                }
+                return out;
+            });
+
+        mcp_server.AddTool("self.sd_music.play",
+            "Play MP3 files stored on the TF (microSD) card. "
+            "Use when the user says '播放卡里的歌', '放本地音乐', '放点音乐'（卡已插入时优先这条，最稳）, "
+            "or names a song that exists on the card.\n"
+            "Args:\n"
+            "  `keyword`: artist / title / file-name substring; empty means queue the whole card.\n"
+            "  `limit`: max tracks to queue, 1-20 (default 10).",
+            PropertyList({
+                Property("keyword", kPropertyTypeString, std::string("")),
+                Property("limit", kPropertyTypeInteger, 10, 1, 20)
+            }),
+            [](const PropertyList& properties) -> ReturnValue {
+                auto keyword = properties["keyword"].value<std::string>();
+                int limit = properties["limit"].value<int>();
+
+                auto& lib = SdMusicLibrary::getInstance();
+                std::string err;
+                // 开机后才插卡 / 之前没扫过 -> 这里现场挂载并扫描
+                if (lib.count() == 0 && !lib.rescan(err)) {
+                    return err;
+                }
+
+                auto found = lib.search(keyword, limit);
+                if (found.empty()) {
+                    char msg[192];
+                    snprintf(msg, sizeof(msg), "TF 卡里没有匹配「%s」的曲目（卡上一共 %d 首）",
+                             keyword.c_str(), lib.count());
+                    return std::string(msg);
+                }
+
+                std::vector<Application::MusicTrack> tracks;
+                for (const auto& t : found) {
+                    Application::MusicTrack mt;
+                    mt.url = t.path;   // 以 '/' 开头 → 播放任务走本地文件源
+                    mt.title = t.title;
+                    mt.artist = t.artist;
+                    tracks.push_back(std::move(mt));
+                }
+                if (!Application::GetInstance().PlayMusicPlaylist(tracks, 0)) {
+                    return std::string("本地播放启动失败：音频输出可能被占用");
+                }
+
+                const auto& first = tracks[0];
+                std::string label = first.artist.empty()
+                    ? first.title : (first.artist + " - " + first.title);
+                char msg[224];
+                snprintf(msg, sizeof(msg), "正在播放 TF 卡：%s（已排入 %d 首，"
+                         "可用 self.music.next 切歌、self.music.stop 停止）",
+                         label.c_str(), static_cast<int>(tracks.size()));
+                ESP_LOGI(TAG, "SD 卡播放: %s", label.c_str());
+                return std::string(msg);
+            });
+
+        mcp_server.AddTool("self.sd_music.rescan",
+            "Re-mount and re-scan the TF card. Use after the user swaps the card, adds files to it, "
+            "or when self.sd_music.list says the card is not detected but the user just inserted it.",
+            PropertyList(),
+            [](const PropertyList&) -> ReturnValue {
+                auto& lib = SdMusicLibrary::getInstance();
+                std::string err;
+                if (!lib.rescan(err)) {
+                    return err;
+                }
+                char msg[128];
+                snprintf(msg, sizeof(msg), "已重新扫描 TF 卡，共 %d 首，目录 %s",
+                         lib.count(), lib.scannedDir().c_str());
+                return std::string(msg);
             });
     }
 

@@ -29,6 +29,12 @@ public:
     // SD 卡是否已成功挂载
     bool isMounted() const { return mounted_; }
 
+    // 确保已挂载：开机后才插卡、或换过卡时重新尝试挂载（不重复挂载已成功的卡）
+    bool ensureMounted();
+
+    // 强制重新挂载（先卸载再挂载），用于热插拔/换卡
+    bool remount(int clk = 38, int cmd = 21, int d0 = 39);
+
     // 扫描指定目录下的文件列表（返回完整路径）
     // 例如：listFiles("/sdcard/white-noise", ".mp3") 
     std::vector<std::string> listFiles(const char* dir_path, const char* extension = nullptr);
@@ -49,6 +55,8 @@ private:
     
     bool mounted_ = false;
     sdmmc_card_t* card_ = nullptr;
+    // 记住首次 init 用的引脚，ensureMounted()/remount() 重挂时复用
+    int pins_[3] = {38, 21, 39};
 };
 
 #endif

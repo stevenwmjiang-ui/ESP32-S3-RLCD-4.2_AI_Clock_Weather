@@ -36,6 +36,15 @@ CONFIG_LV_USE_SNAPSHOT=y
 CONFIG_FATFS_LFN_HEAP=y
 # CONFIG_FATFS_LFN_STACK is not set
 
+# FATFS API 必须用 UTF-8 编码！
+# 默认是 ANSI/OEM + CONFIG_FATFS_CODEPAGE=437（美欧代码页），
+# 那样 f_readdir 返回的文件名会把中文映射成 '?'，
+# SD 卡上「周杰伦 - 晴天.mp3」这类文件名全部变成乱码，曲库和语音搜歌都不可用。
+# 打开 UTF-8 后 FatFs 直接用 UTF-8 作为 API 字符编码（FF_LFN_UNICODE=2），
+# 代码页只影响 8.3 短名，中文长文件名可正常读取并直接喂给 UTF-8 字库显示。
+CONFIG_FATFS_API_ENCODING_UTF_8=y
+# CONFIG_FATFS_API_ENCODING_ANSI_OEM is not set
+
 # ============================================================
 # 板型必须在这里钉住！
 # sdkconfig 被 .gitignore 忽略（.gitignore:9），一旦被删除/重新生成，
