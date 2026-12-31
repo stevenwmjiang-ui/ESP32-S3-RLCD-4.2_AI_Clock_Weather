@@ -30,6 +30,7 @@
 #include "board.h"
 #include "application.h"
 #include "lvgl_theme.h"
+#include "managers/alarm_manager.h"
 
 static const char *TAG = "CustomDisplay";
 
@@ -100,11 +101,11 @@ CustomLcdDisplay::CustomLcdDisplay(esp_lcd_panel_io_handle_t panel_io,
         return;
     }
 
-    // 4. 创建天气页 + 音乐页 + 番茄钟页 UI
-    ESP_LOGI(TAG, "创建天气页 + 音乐页 + 番茄钟页 UI");
+    // 4. 创建天气页 + 对话页 + 闹钟/倒计时页 UI
+    ESP_LOGI(TAG, "创建天气页 + 对话页 + 闹钟/倒计时页 UI");
     SetupWeatherUI();
     SetupMusicUI();
-    SetupPomodoroUI();
+    SetupAlarmUI();
     // 告诉显示框架：当前自定义 UI 已经初始化完成
     // 否则基类的 SetStatus/ShowNotification 会一直误判为“UI 未准备好”
     setup_ui_called_ = true;
@@ -122,9 +123,9 @@ CustomLcdDisplay::CustomLcdDisplay(esp_lcd_panel_io_handle_t panel_io,
     lv_obj_invalidate(lv_screen_active());
     lv_refr_now(display_);
     lvgl_port_unlock();
-    ESP_LOGI(TAG, "首帧强制刷新完成: mode=%d weather=%p music=%p pomo=%p",
+    ESP_LOGI(TAG, "首帧强制刷新完成: mode=%d weather=%p music=%p alarm=%p",
              static_cast<int>(display_mode_), (void*)weather_page_,
-             (void*)music_page_, (void*)pomodoro_page_);
+             (void*)music_page_, (void*)alarm_page_);
 }
 
 CustomLcdDisplay::~CustomLcdDisplay() {
@@ -371,6 +372,17 @@ void CustomLcdDisplay::RenderChatHistory(bool jump_to_bottom) {
         int y = lv_obj_get_scroll_y(music_chat_scroll_);
         chat_scroll_y_ = (y > 0) ? y : 0;
     }
+
+    // 闹钟/倒计时页的 AI 框同步渲染。该框只有约 4 行，
+    // 因此不做"一行一步"慢滚，直接贴底保证最新内容可见。
+    if (alarm_chat_label_ != nullptr) {
+        lv_label_set_long_mode(alarm_chat_label_, LV_LABEL_LONG_WRAP);
+        lv_label_set_text(alarm_chat_label_, chat_history_.c_str());
+        if (alarm_chat_scroll_ != nullptr) {
+            lv_obj_update_layout(alarm_chat_scroll_);
+            lv_obj_scroll_to_y(alarm_chat_scroll_, LV_COORD_MAX, LV_ANIM_OFF);
+        }
+    }
 }
 
 void CustomLcdDisplay::StepChatScroll() {
@@ -401,6 +413,12 @@ void CustomLcdDisplay::ResetChatHistoryInternal() {
     }
     if (music_chat_scroll_ != nullptr) {
         lv_obj_scroll_to_y(music_chat_scroll_, 0, LV_ANIM_OFF);
+    }
+    if (alarm_chat_label_ != nullptr) {
+        lv_label_set_text(alarm_chat_label_, "");
+    }
+    if (alarm_chat_scroll_ != nullptr) {
+        lv_obj_scroll_to_y(alarm_chat_scroll_, 0, LV_ANIM_OFF);
     }
 }
 
@@ -453,7 +471,7 @@ void CustomLcdDisplay::ShowSystemInfoText(const char* text) {
 
 void CustomLcdDisplay::SetChatMessage(const char* role, const char* content) {
     DisplayLockGuard lock(this);
-    if (chat_status_label_ == nullptr && music_chat_status_label_ == nullptr && pomo_chat_status_label_ == nullptr) return;
+    if (chat_status_label_ == nullptr && music_chat_status_label_ == nullptr && alarm_chat_label_ == nullptr) return;
     if (!content || strlen(content) == 0) return;
 
     const std::string text = NormalizeChatText(content);
@@ -521,7 +539,8 @@ void CustomLcdDisplay::SetChatMessage(const char* role, const char* content) {
     // 对话页：累积进历史缓冲 + 节流渲染（不再逐条覆写、不再瞬间跳到底部）
     AppendChatLine(role, text);
     // 番茄钟页仍是单条状态文案，直接更新
-    UpdateConversationLabel(pomo_chat_status_label_, nullptr, text);
+    // 闹钟/倒计时页的 AI 框（同样复用历史缓冲，保证三页内容一致）
+    UpdateConversationLabel(alarm_chat_label_, alarm_chat_scroll_, text);
 }
 
 void CustomLcdDisplay::SetEmotion(const char* emotion) {
@@ -563,11 +582,8 @@ void CustomLcdDisplay::SetEmotion(const char* emotion) {
     if (music_emotion_label_) {
         lv_label_set_text(music_emotion_label_, text);
     }
-    if (pomo_emotion_label_) {
-        lv_label_set_text(pomo_emotion_label_, text);
-    }
     
-    // 2. 加载表情图片（待机页 + 对话页 + 番茄钟页同步更新）
+    // 2. 加载表情图片（待机页 + 对话页同步更新）
     //    优先用主题（assets 资源包）里的 emoji；取不到时回退到固件内置的 Twemoji64
     //    （xiaozhi-fonts 组件里已编译进 flash，不依赖 assets 分区是否打包 emoji）。
     //    旧实现只在 current_theme_ 非空时取图，而 assets 包不含 emoji 时
@@ -611,15 +627,7 @@ void CustomLcdDisplay::SetEmotion(const char* emotion) {
             lv_obj_add_flag(music_emotion_img_, LV_OBJ_FLAG_HIDDEN);
         }
     }
-    // 番茄钟页 emoji
-    if (pomo_emotion_img_) {
-        if (has_image) {
-            lv_image_set_src(pomo_emotion_img_, image_dsc);
-            lv_obj_remove_flag(pomo_emotion_img_, LV_OBJ_FLAG_HIDDEN);
-        } else {
-            lv_obj_add_flag(pomo_emotion_img_, LV_OBJ_FLAG_HIDDEN);
-        }
-    }
+    // 番茄钟页已下线；闹钟/倒计时页不放表情，控件保持 nullptr
 }
 
 void CustomLcdDisplay::ClearChatMessages() {
@@ -627,8 +635,6 @@ void CustomLcdDisplay::ClearChatMessages() {
     if (chat_status_label_) lv_label_set_text(chat_status_label_, "");
     // 对话页：连同历史缓冲与滚动位置一起复位（否则脏缓冲会在下一拍又被渲染出来）
     ResetChatHistoryInternal();
-    if (pomo_chat_status_label_) lv_label_set_text(pomo_chat_status_label_, "");
-    // 表情不清除，保持常驻
 }
 
 // ===== 重写状态栏更新（禁用基类的 Font Awesome 文字更新）=====
@@ -664,7 +670,7 @@ void CustomLcdDisplay::ApplyDisplayMode() {
     // 先隐藏所有页面
     if (weather_page_) lv_obj_add_flag(weather_page_, LV_OBJ_FLAG_HIDDEN);
     if (music_page_) lv_obj_add_flag(music_page_, LV_OBJ_FLAG_HIDDEN);
-    if (pomodoro_page_) lv_obj_add_flag(pomodoro_page_, LV_OBJ_FLAG_HIDDEN);
+    if (alarm_page_) lv_obj_add_flag(alarm_page_, LV_OBJ_FLAG_HIDDEN);
 
     // 显示当前页面
     switch (display_mode_) {
@@ -674,8 +680,17 @@ void CustomLcdDisplay::ApplyDisplayMode() {
         case MODE_MUSIC:
             if (music_page_) lv_obj_remove_flag(music_page_, LV_OBJ_FLAG_HIDDEN);
             break;
-        case MODE_POMODORO:
-            if (pomodoro_page_) lv_obj_remove_flag(pomodoro_page_, LV_OBJ_FLAG_HIDDEN);
+        case MODE_ALARM:
+            if (alarm_page_) {
+                lv_obj_remove_flag(alarm_page_, LV_OBJ_FLAG_HIDDEN);
+                // 切页后强制重画功能区
+                shown_alarm_next_.clear();
+                shown_alarm_list_.clear();
+                shown_alarm_big_.clear();
+                shown_alarm_info_.clear();
+                shown_alarm_progress_ = -1000;
+                alarm_view_mode_ = -1;
+            }
             break;
     }
 }
@@ -687,18 +702,18 @@ void CustomLcdDisplay::CycleDisplayMode() {
     // 用户手动切页 = 显式意图，取消“对话结束后自动回待机”的待办，
     // 否则下一轮空闲就会把用户手动选的页面抢回去。
     auto_chat_page_ = false;
-    // 三页循环：天气 → 音乐 → 番茄钟 → 天气
+    // 三页循环：待机大时钟 → 对话 → 闹钟/倒计时 → 待机
     switch (display_mode_) {
         case MODE_WEATHER:  display_mode_ = MODE_MUSIC; break;
-        case MODE_MUSIC:    display_mode_ = MODE_POMODORO; break;
-        case MODE_POMODORO: display_mode_ = MODE_WEATHER; break;
+        case MODE_MUSIC:    display_mode_ = MODE_ALARM; break;
+        case MODE_ALARM:    display_mode_ = MODE_WEATHER; break;
     }
     ApplyDisplayMode();
     const char* name = "未知";
     switch (display_mode_) {
-        case MODE_WEATHER:  name = "天气页"; break;
-        case MODE_MUSIC:    name = "音乐页"; break;
-        case MODE_POMODORO: name = "番茄钟"; break;
+        case MODE_WEATHER:  name = "待机大时钟"; break;
+        case MODE_MUSIC:    name = "对话页"; break;
+        case MODE_ALARM:    name = "闹钟/倒计时"; break;
     }
     ESP_LOGI(TAG, "页面切换: %s", name);
 }
@@ -872,32 +887,159 @@ void CustomLcdDisplay::SwitchToWeatherPage() {
     }
 }
 
-// ===== 番茄钟页面方法 =====
+// ===== 闹钟 / 倒计时页面方法 =====
 
-void CustomLcdDisplay::SwitchToPomodoroPage() {
+void CustomLcdDisplay::SwitchToAlarmPage() {
     DisplayLockGuard lock(this);
-    auto_chat_page_ = false;   // 番茄钟页面由用户/工具显式控制，不被对话自动切页抢回
-    if (display_mode_ != MODE_POMODORO) {
-        display_mode_ = MODE_POMODORO;
+    // 闹钟页由用户按键或响铃显式控制，不参与"对话结束自动回待机"的抢占
+    auto_chat_page_ = false;
+    if (display_mode_ != MODE_ALARM) {
+        display_mode_ = MODE_ALARM;
         ApplyDisplayMode();
-        ESP_LOGI(TAG, "自动切换到番茄钟页");
+        ESP_LOGI(TAG, "切换到闹钟/倒计时页");
     }
 }
 
-void CustomLcdDisplay::UpdatePomodoroDisplay(const char* state_text, const char* countdown_text,
-                                              int progress_permille, const char* info_text) {
-    DisplayLockGuard lock(this);
-    if (pomo_state_label_ && state_text) {
-        lv_label_set_text(pomo_state_label_, state_text);
+// 功能区三态：0=闹钟列表 1=倒计时 2=响铃。只在状态真的变化时才切可见性，
+// 避免 RLCD 每拍都产生无谓的失效区域（一次 label 写入 = 一次全帧推送）。
+void CustomLcdDisplay::UpdateAlarmPageInternal() {
+    auto& mgr = AlarmManager::getInstance();
+    time_t now_epoch = time(nullptr);
+    struct tm now = {};
+    localtime_r(&now_epoch, &now);
+
+    const uint32_t now_ms = xTaskGetTickCount() * portTICK_PERIOD_MS;
+
+    int mode = 0;
+    if (mgr.isRinging()) {
+        mode = 2;
+    } else if (mgr.countdownActive()) {
+        mode = 1;
     }
-    if (pomo_countdown_label_ && countdown_text) {
-        lv_label_set_text(pomo_countdown_label_, countdown_text);
+
+    if (mode != alarm_view_mode_) {
+        alarm_view_mode_ = mode;
+        const bool show_list = (mode == 0);
+        const bool show_big = (mode != 0);
+        if (alarm_next_label_) {
+            show_list ? lv_obj_remove_flag(alarm_next_label_, LV_OBJ_FLAG_HIDDEN)
+                      : lv_obj_add_flag(alarm_next_label_, LV_OBJ_FLAG_HIDDEN);
+        }
+        if (alarm_list_label_) {
+            show_list ? lv_obj_remove_flag(alarm_list_label_, LV_OBJ_FLAG_HIDDEN)
+                      : lv_obj_add_flag(alarm_list_label_, LV_OBJ_FLAG_HIDDEN);
+        }
+        if (alarm_big_label_) {
+            show_big ? lv_obj_remove_flag(alarm_big_label_, LV_OBJ_FLAG_HIDDEN)
+                     : lv_obj_add_flag(alarm_big_label_, LV_OBJ_FLAG_HIDDEN);
+        }
+        if (alarm_info_label_) {
+            show_big ? lv_obj_remove_flag(alarm_info_label_, LV_OBJ_FLAG_HIDDEN)
+                     : lv_obj_add_flag(alarm_info_label_, LV_OBJ_FLAG_HIDDEN);
+        }
+        if (alarm_progress_bar_) {
+            // 进度条只在倒计时时出现（响铃没有"进度"可言）
+            (mode == 1) ? lv_obj_remove_flag(alarm_progress_bar_, LV_OBJ_FLAG_HIDDEN)
+                        : lv_obj_add_flag(alarm_progress_bar_, LV_OBJ_FLAG_HIDDEN);
+        }
+        // 切态后强制刷新一次全部字段
+        shown_alarm_next_.clear();
+        shown_alarm_list_.clear();
+        shown_alarm_big_.clear();
+        shown_alarm_info_.clear();
+        shown_alarm_progress_ = -1000;
     }
-    if (pomo_progress_bar_) {
-        lv_bar_set_value(pomo_progress_bar_, progress_permille, LV_ANIM_OFF);
+
+    if (mode == 2) {
+        // ── 响铃中 ──
+        const std::string text = mgr.ringingText();
+        if (alarm_big_label_ && shown_alarm_big_ != text) {
+            lv_label_set_text(alarm_big_label_, text.c_str());
+            shown_alarm_big_ = text;
+        }
+        char info[64];
+        snprintf(info, sizeof(info), "按 BOOT 或说「停止」关闭 · 剩余 %d 秒",
+                 mgr.ringSecondsLeft(now_ms));
+        if (alarm_info_label_ && shown_alarm_info_ != info) {
+            lv_label_set_text(alarm_info_label_, info);
+            shown_alarm_info_ = info;
+        }
+        return;
     }
-    if (pomo_info_label_ && info_text) {
-        lv_label_set_text(pomo_info_label_, info_text);
+
+    if (mode == 1) {
+        // ── 倒计时中 ──
+        const int left = mgr.countdownRemainingSec(now_epoch);
+        const int total = mgr.countdownTotalSec();
+        char big[16];
+        snprintf(big, sizeof(big), "%02d:%02d", left / 60, left % 60);
+        if (alarm_big_label_ && shown_alarm_big_ != big) {
+            lv_label_set_text(alarm_big_label_, big);
+            shown_alarm_big_ = big;
+        }
+        char info[64];
+        if (mgr.countdownLabel()[0] != '\0') {
+            snprintf(info, sizeof(info), "设定 %d 分钟 · %s",
+                     total / 60, mgr.countdownLabel());
+        } else {
+            snprintf(info, sizeof(info), "设定 %d 分钟", total / 60);
+        }
+        if (alarm_info_label_ && shown_alarm_info_ != info) {
+            lv_label_set_text(alarm_info_label_, info);
+            shown_alarm_info_ = info;
+        }
+        int permille = 0;
+        if (total > 0) {
+            permille = ((total - left) * 1000) / total;
+            if (permille > 1000) permille = 1000;
+        }
+        if (alarm_progress_bar_ && shown_alarm_progress_ != permille) {
+            lv_bar_set_value(alarm_progress_bar_, permille, LV_ANIM_OFF);
+            shown_alarm_progress_ = permille;
+        }
+        return;
+    }
+
+    // ── 常规：下一个闹钟 + 列表 ──
+    const int next_idx = mgr.nextIndex(now);
+    std::string next_line;
+    if (next_idx < 0) {
+        next_line = (mgr.count() == 0)
+            ? "暂无闹钟，说「7点叫我起床」添加"
+            : "闹钟都已关闭，说「打开第1个闹钟」启用";
+    } else {
+        const int mins = mgr.minutesToNext(now);
+        char tail[32];
+        if (mins >= 60) {
+            snprintf(tail, sizeof(tail), "还有 %d 小时 %d 分", mins / 60, mins % 60);
+        } else {
+            snprintf(tail, sizeof(tail), "还有 %d 分钟", mins);
+        }
+        next_line = "下一个 " + mgr.describe(next_idx) + "（" + tail + "）";
+    }
+    if (alarm_next_label_ && shown_alarm_next_ != next_line) {
+        lv_label_set_text(alarm_next_label_, next_line.c_str());
+        shown_alarm_next_ = next_line;
+    }
+
+    std::string list;
+    const int shown = (mgr.count() < 5) ? mgr.count() : 5;
+    for (int i = 0; i < shown; ++i) {
+        if (i > 0) {
+            list += "\n";
+        }
+        list += std::to_string(i + 1) + ". " + mgr.describe(i);
+    }
+    if (mgr.count() > shown) {
+        list += "\n… 共 " + std::to_string(mgr.count()) + " 个";
+    }
+    if (list.empty()) {
+        list = "说「每天7点叫我起床」或「倒计时15分钟」";
+    }
+    if (alarm_list_label_ && shown_alarm_list_ != list) {
+        lv_label_set_long_mode(alarm_list_label_, LV_LABEL_LONG_WRAP);
+        lv_label_set_text(alarm_list_label_, list.c_str());
+        shown_alarm_list_ = list;
     }
 }
 

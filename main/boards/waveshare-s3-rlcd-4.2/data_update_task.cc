@@ -25,7 +25,7 @@
 #include "assets/lang_config.h"
 #include "managers/sensor_manager.h"
 #include "managers/weather_manager.h"
-#include "managers/pomodoro_manager.h"
+#include "managers/alarm_manager.h"
 #include "config.h"              // WEATHER_REFRESH_MIN（端侧天气调度）
 #include "secret_config.h"       // 与 sensor_manager 一致，用板级目录内的同一份配置
                                  // （旧写法 "../../secret_config.h" 会指到 main/secret_config.h，
@@ -253,7 +253,15 @@ void CustomLcdDisplay::DataUpdateTask(void *arg) {
                 strftime(time_buf, sizeof(time_buf), "%H:%M", &timeinfo);
                 if (self->time_label_) lv_label_set_text(self->time_label_, time_buf);
                 if (self->music_time_label_) lv_label_set_text(self->music_time_label_, time_buf);
-                if (self->pomo_time_label_) lv_label_set_text(self->pomo_time_label_, time_buf);
+                if (self->alarm_time_label_) lv_label_set_text(self->alarm_time_label_, time_buf);
+                // 闹钟页状态栏日期带星期（中文短名，避免依赖 locale 的 %a）
+                if (self->alarm_date_label_) {
+                    static const char* kWeekCn[7] = {"周日", "周一", "周二", "周三", "周四", "周五", "周六"};
+                    char adate[32];
+                    strftime(adate, sizeof(adate), "%Y.%m.%d", &timeinfo);
+                    std::string dt = std::string(adate) + " " + kWeekCn[timeinfo.tm_wday % 7];
+                    lv_label_set_text(self->alarm_date_label_, dt.c_str());
+                }
 
                 // 待机页顶栏日期（UI 01: "2025.12.11"）。
                 // 直接由系统本地时间格式化，不再依赖 weather_ui 里的 LVGL 定时器
@@ -273,70 +281,56 @@ void CustomLcdDisplay::DataUpdateTask(void *arg) {
             }
         }  // DisplayLockGuard 自动释放
 
-        // ===== 备忘闹钟检查（在锁外执行，避免长时间持锁）=====
-        if (minute_changed) {
-            if (time_synced) {
-                Settings memo_rd("memo", false);
-                std::string memo_json = memo_rd.GetString("items", "");
-                
-                // 🔍 调试：打印当前时间和备忘录 JSON
-                char time_buf[16];
-                strftime(time_buf, sizeof(time_buf), "%H:%M", &timeinfo);
-                ESP_LOGI(TAG, "⏰ 备忘闹钟检查: 当前时间=%s, NVS数据=%s", 
-                         time_buf, memo_json.empty() ? "(空)" : memo_json.c_str());
-                
-                if (!memo_json.empty()) {
-                    cJSON *memo_arr = cJSON_Parse(memo_json.c_str());
-                    if (memo_arr && cJSON_IsArray(memo_arr)) {
-                        bool memo_changed = false;
-                        int total_items = cJSON_GetArraySize(memo_arr);
-                        ESP_LOGI(TAG, "⏰ 备忘列表共 %d 条", total_items);
-                        
-                        // 倒序遍历，这样删除不会打乱前面的索引
-                        for (int mi = total_items - 1; mi >= 0; mi--) {
-                            cJSON *memo_item = cJSON_GetArrayItem(memo_arr, mi);
-                            cJSON *mt = cJSON_GetObjectItem(memo_item, "t");
-                            cJSON *mc = cJSON_GetObjectItem(memo_item, "c");
-                            
-                            // 🔍 调试：打印每条备忘的时间
-                            if (mt && mt->valuestring) {
-                                ESP_LOGI(TAG, "⏰ 检查备忘[%d]: 时间=%s, 内容=%s", 
-                                         mi, mt->valuestring, 
-                                         (mc && mc->valuestring) ? mc->valuestring : "(空)");
-                            }
-                            
-                            // 只匹配 "HH:MM" 格式（5个字符，中间是冒号）
-                            if (mt && mt->valuestring && strlen(mt->valuestring) == 5 
-                                && mt->valuestring[2] == ':') {
-                                if (strcmp(mt->valuestring, time_buf) == 0) {
-                                    const char *memo_text = (mc && mc->valuestring) ? mc->valuestring : "备忘提醒";
-                                    char alert_buf[128];
-                                    snprintf(alert_buf, sizeof(alert_buf), "备忘提醒: %s %s", mt->valuestring, memo_text);
-                                    ESP_LOGI(TAG, "🔔 触发备忘闹钟: %s", alert_buf);
-                                    
-                                    // 播放提示音 + 屏幕显示提醒
-                                    app.Alert("提醒", alert_buf, "happy", Lang::Sounds::OGG_POPUP);
+        // ===== 闹钟 / 倒计时判定（在锁外做数据计算，只有需要动屏幕时才加锁）=====
+        // 注意：备忘的 time 定时提醒已废弃，所有定时提醒统一由闹钟承担，
+        // 避免出现两套提醒互相抢屏、互相静音。
+        int fired_alarm = -1;
+        bool countdown_done = false;
+        std::string countdown_label_snapshot;
+        auto& alarms = AlarmManager::getInstance();
 
-                                    // 触发后从列表中删除这条
-                                    cJSON_DeleteItemFromArray(memo_arr, mi);
-                                    memo_changed = true;
-                                }
-                            }
-                        }
-                        // 如果有条目被删除，写回 NVS 并刷新屏幕
-                        if (memo_changed) {
-                            char *new_json = cJSON_PrintUnformatted(memo_arr);
-                            {
-                                Settings memo_wr("memo", true);
-                                memo_wr.SetString("items", new_json);
-                            }
-                            cJSON_free(new_json);
-                            self->RefreshMemoDisplay();  // 这个函数会自动获取锁
-                            ESP_LOGI(TAG, "✅ 已过期备忘已自动删除");
-                        }
-                        cJSON_Delete(memo_arr);
-                    }
+        // time_synced 门控：开机初期 RTC 可能是旧时间，不拦住就会立刻误响
+        if (time_synced) {
+            if (minute_changed) {
+                fired_alarm = alarms.tickMinute(timeinfo);
+            }
+            if (alarms.countdownActive()) {
+                countdown_label_snapshot = alarms.countdownLabel();
+                countdown_done = alarms.countdownDue(now);
+            }
+        }
+
+        if (fired_alarm >= 0 || countdown_done) {
+            DisplayLockGuard alert_lock(self);
+            if (fired_alarm >= 0) {
+                alarms.startRinging(fired_alarm);
+                const std::string what = alarms.ringingText();
+                char alert_buf[112];
+                snprintf(alert_buf, sizeof(alert_buf), "闹钟 %s · 按 BOOT 或说「停止」关闭",
+                         what.c_str());
+                ESP_LOGI(TAG, "🔔 闹钟触发，切到闹钟页: %s", what.c_str());
+                // 响铃时强制占用闹钟页（决策 6），并取消"对话结束回待机"的待办
+                self->display_mode_ = MODE_ALARM;
+                self->auto_chat_page_ = false;
+                self->NotifyUserActivity();
+                self->ApplyDisplayMode();
+                self->UpdateAlarmPageInternal();
+                app.Alert("闹钟", alert_buf, "happy", Lang::Sounds::OGG_POPUP);
+            } else {
+                char alert_buf[112];
+                if (!countdown_label_snapshot.empty()) {
+                    snprintf(alert_buf, sizeof(alert_buf), "倒计时结束：%s",
+                             countdown_label_snapshot.c_str());
+                } else {
+                    snprintf(alert_buf, sizeof(alert_buf), "倒计时结束");
                 }
+                ESP_LOGI(TAG, "⏳ 倒计时结束，切到闹钟页");
+                self->display_mode_ = MODE_ALARM;
+                self->auto_chat_page_ = false;
+                self->NotifyUserActivity();
+                self->ApplyDisplayMode();
+                self->UpdateAlarmPageInternal();
+                app.Alert("倒计时", alert_buf, "happy", Lang::Sounds::OGG_SUCCESS);
             }
         }
 
@@ -362,7 +356,6 @@ void CustomLcdDisplay::DataUpdateTask(void *arg) {
                         snprintf(buf, sizeof(buf), "%.1f°C  %.0f%%", sd.temperature, sd.humidity);
                         if (self->sensor_label_) lv_label_set_text(self->sensor_label_, buf);
                         if (self->music_sensor_label_) lv_label_set_text(self->music_sensor_label_, buf);
-                        if (self->pomo_sensor_label_) lv_label_set_text(self->pomo_sensor_label_, buf);
                         self->last_temp_ = sd.temperature;
                         self->last_humi_ = sd.humidity;
                     }
@@ -421,8 +414,8 @@ void CustomLcdDisplay::DataUpdateTask(void *arg) {
                         if (self->music_battery_icon_img_) {
                             lv_image_set_src(self->music_battery_icon_img_, icon_src);
                         }
-                        if (self->pomo_battery_icon_img_) {
-                            lv_image_set_src(self->pomo_battery_icon_img_, icon_src);
+                        if (self->alarm_battery_icon_img_) {
+                            lv_image_set_src(self->alarm_battery_icon_img_, icon_src);
                         }
                         self->shown_battery_icon_ = icon_mode;
                     }
@@ -432,7 +425,7 @@ void CustomLcdDisplay::DataUpdateTask(void *arg) {
                         snprintf(bat_buf, sizeof(bat_buf), "%d%%", cached_battery_level);
                         if (self->battery_pct_label_) lv_label_set_text(self->battery_pct_label_, bat_buf);
                         if (self->music_battery_pct_label_) lv_label_set_text(self->music_battery_pct_label_, bat_buf);
-                        if (self->pomo_battery_pct_label_) lv_label_set_text(self->pomo_battery_pct_label_, bat_buf);
+                        if (self->alarm_battery_pct_label_) lv_label_set_text(self->alarm_battery_pct_label_, bat_buf);
                         self->shown_battery_level_ = cached_battery_level;
                     }
 
@@ -468,8 +461,8 @@ void CustomLcdDisplay::DataUpdateTask(void *arg) {
                     if (self->music_wifi_icon_img_) {
                         lv_image_set_src(self->music_wifi_icon_img_, wifi_src);
                     }
-                    if (self->pomo_wifi_icon_img_) {
-                        lv_image_set_src(self->pomo_wifi_icon_img_, wifi_src);
+                    if (self->alarm_wifi_icon_img_) {
+                        lv_image_set_src(self->alarm_wifi_icon_img_, wifi_src);
                     }
                     self->shown_wifi_state_ = static_cast<int>(ds);
                 }
@@ -505,14 +498,9 @@ void CustomLcdDisplay::DataUpdateTask(void *arg) {
                 if (self->music_emotion_label_) {
                     lv_label_set_text(self->music_emotion_label_, emotion_text);
                 }
-                // 番茄钟运行中时，番茄钟页面的 AI 卡片不被普通状态变化覆盖
-                // 只在空闲时才让番茄钟页面跟随设备状态
-                auto& pomo_inst = PomodoroManager::getInstance();
-                bool pomo_running = (pomo_inst.getState() != PomodoroManager::IDLE);
+                // 闹钟响铃期间不覆盖页面文案（响铃视图由 UpdateAlarmPageInternal 独占）
+                const bool alarm_ringing = AlarmManager::getInstance().isRinging();
 
-                if (!pomo_running && self->pomo_emotion_label_) {
-                    lv_label_set_text(self->pomo_emotion_label_, emotion_text);
-                }
                 // 非说话/配网/激活状态时更新右侧文字（这些状态由 Alert/SetChatMessage 管理详细信息）
                 if (ds != kDeviceStateSpeaking && ds != kDeviceStateWifiConfiguring &&
                     ds != kDeviceStateActivating && self->chat_status_label_ && strlen(status_text) > 0) {
@@ -531,11 +519,8 @@ void CustomLcdDisplay::DataUpdateTask(void *arg) {
                     const char* state_text = (strlen(status_text) > 0) ? status_text : emotion_text;
                     self->SetDeviceStateText(state_text);
                 }
-                if (!pomo_running && ds != kDeviceStateSpeaking && ds != kDeviceStateWifiConfiguring &&
-                    ds != kDeviceStateActivating && self->pomo_chat_status_label_ && strlen(status_text) > 0) {
-                    lv_label_set_long_mode(self->pomo_chat_status_label_, LV_LABEL_LONG_WRAP);
-                    lv_label_set_text(self->pomo_chat_status_label_, status_text);
-                }
+                // 闹钟页的 AI 框由 chat_history_ 统一渲染（SetChatMessage / RenderChatHistory），
+                // 这里不再单独写状态短文案，避免和正文内容互相覆盖。
                 // ===== 对话自动切页 =====
                 // 一开始交互就进对话页（music 页已重做为对话页），回到空闲再自动回待机页。
                 // 注意：本块已经持有 DisplayLockGuard，esp_lvgl_port 的锁虽然是递归锁，
@@ -545,7 +530,7 @@ void CustomLcdDisplay::DataUpdateTask(void *arg) {
                     const bool needs_attention = (ds == kDeviceStateWifiConfiguring ||
                                                   ds == kDeviceStateActivating ||
                                                   ds == kDeviceStateFatalError);
-                    if ((in_audio_session || needs_attention) && !pomo_running) {
+                    if ((in_audio_session || needs_attention) && !alarm_ringing) {
                         // ⚠️ 登记"交互结束后要回待机页"必须放在 display_mode_ 判断之外。
                         // 音乐播放时 SwitchToMusicPage() 已经把页面切到对话页，
                         // 若只在"需要切页"的分支里置标志，标志永远是 false ——
@@ -593,7 +578,7 @@ void CustomLcdDisplay::DataUpdateTask(void *arg) {
             //       - 番茄钟没在跑（番茄钟页面优先）
             if (self->auto_chat_page_ && ds == kDeviceStateIdle &&
                 self->display_mode_ == MODE_MUSIC && !app.IsMusicPlaying() &&
-                PomodoroManager::getInstance().getState() == PomodoroManager::IDLE) {
+                !AlarmManager::getInstance().isRinging()) {
                 self->display_mode_ = MODE_WEATHER;
                 self->ApplyDisplayMode();
                 self->auto_chat_page_ = false;
@@ -611,57 +596,25 @@ void CustomLcdDisplay::DataUpdateTask(void *arg) {
             }
         }  // DisplayLockGuard 自动释放
 
-        // ===== 番茄钟 UI 刷新 =====
-        // 番茄钟运行时，每秒更新倒计时显示和进度条
+        // ===== 闹钟 / 倒计时页刷新 + 响铃驱动 =====
+        // 每秒一次：响铃重播提示音、闹钟页内容按需重绘。
+        // 放在锁外判断，只有确实需要动屏幕时才加锁，减少与语音链路的锁竞争。
         {
-            auto& pomo = PomodoroManager::getInstance();
-            auto pomo_state = pomo.getState();
-            if (pomo_state != PomodoroManager::IDLE && self->pomo_countdown_label_) {
-                // 计算进度（千分比）
-                int total = pomo.getTotalSeconds();
-                int remaining = pomo.getRemainingSeconds();
-                int progress = 0;
-                if (total > 0) {
-                    progress = ((total - remaining) * 1000) / total;
-                }
+            auto& mgr = AlarmManager::getInstance();
+            const uint32_t tick_ms = xTaskGetTickCount() * portTICK_PERIOD_MS;
 
-                // 状态文字
-                const char* state_text = "倒计时中";
-                if (pomo_state == PomodoroManager::PAUSED) {
-                    state_text = "已暂停";
-                }
+            // ringTick 内部负责：每 3 秒重播一次提示音、超过 60 秒自动停
+            if (mgr.ringTick(tick_ms)) {
+                // 决策 4：循环播放 popup.ogg（零新增资源）
+                app.PlaySound(Lang::Sounds::OGG_POPUP);
+                ESP_LOGI(TAG, "🔔 闹钟响铃中…（剩余 %d 秒）", mgr.ringSecondsLeft(tick_ms));
+            }
 
-                // 设定信息
-                char info_buf[64];
-                snprintf(info_buf, sizeof(info_buf), "共 %d 分钟", pomo.getMinutes());
-
-                // 更新 UI
-                self->UpdatePomodoroDisplay(
-                    state_text,
-                    pomo.getRemainingTimeStr().c_str(),
-                    progress,
-                    info_buf
-                );
-
-                // 番茄钟运行中时，覆盖底部 AI 卡的显示
-                // 只在 AI 不说话时更新（说话时由 SetChatMessage 管理）
-                if (ds != kDeviceStateSpeaking) {
-                    DisplayLockGuard pomo_lock(self);
-                    if (self->pomo_emotion_label_) {
-                        const char* pomo_emoji = (pomo_state == PomodoroManager::PAUSED) ? "暂停" : "专注";
-                        lv_label_set_text(self->pomo_emotion_label_, pomo_emoji);
-                    }
-                    if (self->pomo_chat_status_label_) {
-                        char pomo_status_buf[64];
-                        if (pomo_state == PomodoroManager::PAUSED) {
-                            snprintf(pomo_status_buf, sizeof(pomo_status_buf), "已暂停，说“继续番茄钟”可恢复");
-                        } else {
-                            snprintf(pomo_status_buf, sizeof(pomo_status_buf), "白噪音播放中，专注进行中");
-                        }
-                        lv_label_set_long_mode(self->pomo_chat_status_label_, LV_LABEL_LONG_WRAP);
-                        lv_label_set_text(self->pomo_chat_status_label_, pomo_status_buf);
-                    }
-                }
+            // 闹钟页可见时每秒重绘一次功能区（内部有变化检测，值没变不会刷屏）。
+            // 响铃超时自动停后，这里也会自然切回列表视图。
+            if (self->display_mode_ == MODE_ALARM && !self->showing_system_info_) {
+                DisplayLockGuard alarm_lock(self);
+                self->UpdateAlarmPageInternal();
             }
         }
 

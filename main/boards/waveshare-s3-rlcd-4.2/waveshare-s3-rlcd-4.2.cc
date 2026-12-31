@@ -18,7 +18,7 @@
 #include "lvgl.h"
 #include "managers/sensor_manager.h"
 #include "managers/sdcard_manager.h"
-#include "managers/pomodoro_manager.h"
+#include "managers/alarm_manager.h"
 #include "managers/sd_music_library.h"
 
 // 声明小智字体（用于系统信息显示时临时切换字体大小）
@@ -94,6 +94,20 @@ private:
     void InitializeButtons() { 
         // BOOT 按钮（GPIO0）- 主要交互按键
         boot_button_.OnClick([this]() {
+
+            // 决策 1：闹钟响铃期间 BOOT 优先"关闭闹钟"，而不是开始对讲。
+            // 否则用户想关掉铃声必须先唤醒再说话，铃声会一直响。
+            auto& alarms = AlarmManager::getInstance();
+            if (alarms.isRinging()) {
+                alarms.dismiss();
+                ESP_LOGI(TAG, "BOOT 单击：关闭闹钟响铃");
+                if (display_) {
+                    // UpdateAlarmPageInternal 要求调用者持有 DisplayLock
+                    DisplayLockGuard lock(display_);
+                    display_->UpdateAlarmPageInternal();
+                }
+                return;
+            }
             if (display_) display_->NotifyUserActivity();  // 记录用户活动
             auto& app = Application::GetInstance();
             if (app.GetDeviceState() == kDeviceStateStarting) {
@@ -340,10 +354,10 @@ private:
         // ===== 屏幕切换工具（语音可调用）=====
         mcp_server.AddTool(
             "self.disp.switch",
-            "Switch display page between weather, music, and pomodoro.\n"
-            "Use when user says: '切到音乐页', '打开天气页', '切换屏幕', '打开番茄钟页面', 'switch screen'.\n"
+            "Switch display page between standby clock, conversation, and alarm/countdown.\n"
+            "Use when user says: '切到音乐页', '打开天气页', '切换屏幕', '打开闹钟页面', '看看倒计时', 'switch screen'.\n"
             "Args:\n"
-            "  `mode`: 'toggle' | 'music' | 'weather' | 'pomodoro' (default: 'toggle')",
+            "  `mode`: 'toggle' | 'music' | 'weather' | 'alarm' (default: 'toggle')",
             PropertyList({
                 Property("mode", kPropertyTypeString, std::string("toggle"))
             }),
@@ -369,111 +383,136 @@ private:
                     display_->SwitchToMusicPage();
                 } else if (mode == "weather") {
                     display_->SwitchToWeatherPage();
-                } else if (mode == "pomodoro") {
-                    display_->SwitchToPomodoroPage();
+                } else if (mode == "alarm") {
+                    display_->SwitchToAlarmPage();
                 } else {
-                    return std::string("参数 mode 无效，请使用 toggle/music/weather/pomodoro");
+                    return std::string("参数 mode 无效，请使用 toggle/music/weather/alarm");
                 }
 
                 if (display_->IsMusicMode()) return std::string("已切换到音乐页");
-                if (display_->IsPomodoroMode()) return std::string("已切换到番茄钟页");
+                if (display_->IsAlarmMode()) return std::string("已切换到闹钟/倒计时页");
                 return std::string("已切换到天气页");
             }
         );
 
-        // ===== 番茄钟工具 =====
-        mcp_server.AddTool("self.pomodoro.start",
-            "Start a countdown timer with optional white noise from SD card.\n"
-            "Use when user says: '开始番茄钟', '专注25分钟', '倒计时10分钟', 'start pomodoro', '番茄工作法'\n"
+        // ===== 闹钟工具（取代原番茄钟）=====
+        mcp_server.AddTool("self.alarm.add",
+            "Create an alarm on the device. It rings at the given time and shows on the alarm page.\n"
+            "Use when user says: '7点叫我起床', '每天7点半提醒我', '每周一三五晚上9点提醒我跑步', "
+            "'set an alarm for 7am'.\n"
             "Args:\n"
-            "  `minutes`: Countdown duration in minutes (default 25, range 1-120)\n"
-            "  `white_noise`: Whether to play white noise from SD card (default true)",
+            "  `time`: strict HH:MM in 24-hour format, e.g. '07:30', '21:00'.\n"
+            "  `label`: short text shown on screen, e.g. '起床', '跑步'.\n"
+            "  `repeat`: 'once' (default) | 'daily' | 'weekly'.\n"
+            "  `weekdays`: only for repeat='weekly', comma separated 1-7 where 1=Monday, e.g. '1,3,5'.\n"
+            "You MUST convert relative expressions to HH:MM first: '5分钟后' -> '21:18', '晚上8点' -> '20:00'.",
             PropertyList({
-                Property("minutes", kPropertyTypeInteger, 1, 120),
-                Property("white_noise", kPropertyTypeBoolean)
+                Property("time", kPropertyTypeString),
+                Property("label", kPropertyTypeString, std::string("")),
+                Property("repeat", kPropertyTypeString, std::string("once")),
+                Property("weekdays", kPropertyTypeString, std::string(""))
             }),
             [this](const PropertyList& properties) -> ReturnValue {
-                int minutes = 25;
-                bool noise = true;
-                
-                // 安全获取参数（带默认值）
-                try { minutes = properties["minutes"].value<int>(); } catch (...) { minutes = 25; }
-                try { noise = properties["white_noise"].value<bool>(); } catch (...) { noise = true; }
+                auto time_str = properties["time"].value<std::string>();
+                auto label = properties["label"].value<std::string>();
+                auto repeat = properties["repeat"].value<std::string>();
+                auto weekdays = properties["weekdays"].value<std::string>();
 
-                if (minutes < 1) minutes = 1;
-                if (minutes > 120) minutes = 120;
-
-                auto& pomo = PomodoroManager::getInstance();
-                bool ok = pomo.start(minutes, noise);
-                
-                // 自动切换到番茄钟页面
-                if (ok && display_) {
-                    display_->NotifyUserActivity();
-                    display_->SwitchToPomodoroPage();
+                std::string err;
+                if (!AlarmManager::getInstance().add(time_str, label, repeat, weekdays, err)) {
+                    return err;
                 }
-
-                if (ok) {
-                    char buf[128];
-                    snprintf(buf, sizeof(buf), 
-                             "番茄钟已启动：%d 分钟倒计时，白噪音%s",
-                             minutes, noise ? "已开启" : "已关闭");
-                    return std::string(buf);
-                }
-                return std::string("番茄钟启动失败");
-            });
-
-        mcp_server.AddTool("self.pomodoro.stop",
-            "Stop the current Pomodoro timer and white noise.\n"
-            "Use when user says: '停止番茄钟', '结束专注', 'stop pomodoro', '不专注了'",
-            PropertyList(),
-            [this](const PropertyList&) -> ReturnValue {
-                auto& pomo = PomodoroManager::getInstance();
-                if (pomo.getState() == PomodoroManager::IDLE) {
-                    return std::string("番茄钟当前没有在运行");
-                }
-                pomo.stop();
-                
-                // 切回天气页
                 if (display_) {
-                    display_->SwitchToWeatherPage();
+                    display_->NotifyUserActivity();
                 }
-                return std::string("番茄钟已停止");
+                return std::string("闹钟已设置：") + time_str + " " +
+                       (repeat.empty() ? "一次性" : repeat) +
+                       (label.empty() ? "" : (" · " + label));
             });
 
-        mcp_server.AddTool("self.pomodoro.status",
-            "Get current Pomodoro timer status.\n"
-            "Use when user asks: '番茄钟状态', '还剩多少时间', '专注了多久', 'pomodoro status'",
+        mcp_server.AddTool("self.alarm.list",
+            "List all alarms on the device with their index, time, repeat rule and label.\n"
+            "Use when user asks: '我有哪些闹钟', '看看闹钟', 'list my alarms'.",
             PropertyList(),
             [](const PropertyList&) -> ReturnValue {
-                auto& pomo = PomodoroManager::getInstance();
-                auto state = pomo.getState();
-                if (state == PomodoroManager::IDLE) {
-                    return std::string("番茄钟当前未运行。你可以说「开始番茄钟」来启动。");
-                }
+                return AlarmManager::getInstance().listText();
+            });
 
-                char buf[256];
-                snprintf(buf, sizeof(buf),
-                         "番茄钟状态：%s，剩余 %s，共设定 %d 分钟",
-                         pomo.getStateText().c_str(),
-                         pomo.getRemainingTimeStr().c_str(),
-                         pomo.getMinutes());
+        mcp_server.AddTool("self.alarm.delete",
+            "Delete one alarm by its 1-based index (see self.alarm.list).\n"
+            "Use when user says: '删掉第2个闹钟', '取消起床闹钟'.",
+            PropertyList({
+                Property("index", kPropertyTypeInteger, 1, 1, 8)
+            }),
+            [](const PropertyList& properties) -> ReturnValue {
+                int idx = properties["index"].value<int>();
+                auto& mgr = AlarmManager::getInstance();
+                std::string err;
+                if (!mgr.removeAt(idx - 1, err)) {
+                    return err;
+                }
+                return std::string("已删除第 ") + std::to_string(idx) + " 个闹钟，剩余 " +
+                       std::to_string(mgr.count()) + " 个";
+            });
+
+        mcp_server.AddTool("self.alarm.toggle",
+            "Enable or disable one alarm by its 1-based index without deleting it.\n"
+            "Use when user says: '把第1个闹钟关掉', '重新打开闹钟'.",
+            PropertyList({
+                Property("index", kPropertyTypeInteger, 1, 1, 8),
+                Property("on", kPropertyTypeBoolean)
+            }),
+            [](const PropertyList& properties) -> ReturnValue {
+                int idx = properties["index"].value<int>();
+                bool on = properties["on"].value<bool>();
+                std::string err;
+                if (!AlarmManager::getInstance().setEnabled(idx - 1, on, err)) {
+                    return err;
+                }
+                return std::string(on ? "已启用闹钟 " : "已关闭闹钟 ") + std::to_string(idx);
+            });
+
+        // ===== 倒计时工具（取代原番茄钟）=====
+        mcp_server.AddTool("self.countdown.start",
+            "Start a plain countdown on the device (replaces the old Pomodoro).\n"
+            "It shows a big MM:SS on the alarm page with a progress bar and alerts when done.\n"
+            "Use when user says: '倒计时15分钟', '10分钟后提醒我', 'start a 5 minute timer'.\n"
+            "Args:\n"
+            "  `minutes`: 1-1440\n"
+            "  `label`: optional short text, e.g. '煮面'",
+            PropertyList({
+                Property("minutes", kPropertyTypeInteger, 1, 1, 1440),
+                Property("label", kPropertyTypeString, std::string(""))
+            }),
+            [this](const PropertyList& properties) -> ReturnValue {
+                int minutes = properties["minutes"].value<int>();
+                auto label = properties["label"].value<std::string>();
+
+                std::string err;
+                if (!AlarmManager::getInstance().startCountdown(minutes, label, err)) {
+                    return err;
+                }
+                if (display_) {
+                    display_->NotifyUserActivity();
+                    display_->SwitchToAlarmPage();
+                }
+                char buf[96];
+                std::string suffix = label.empty() ? "" : ("（" + label + "）");
+                snprintf(buf, sizeof(buf), "倒计时已启动：%d 分钟%s", minutes, suffix.c_str());
                 return std::string(buf);
             });
 
-        mcp_server.AddTool("self.pomodoro.pause",
-            "Pause or resume the current Pomodoro timer.\n"
-            "Use when user says: '暂停番茄钟', '继续番茄钟', 'pause pomodoro', 'resume'",
+        mcp_server.AddTool("self.countdown.stop",
+            "Cancel the running countdown.\n"
+            "Use when user says: '取消倒计时', '停止倒计时', 'cancel the timer'.",
             PropertyList(),
             [](const PropertyList&) -> ReturnValue {
-                auto& pomo = PomodoroManager::getInstance();
-                auto state = pomo.getState();
-                if (state == PomodoroManager::IDLE) {
-                    return std::string("番茄钟当前未运行，无法暂停");
+                auto& mgr = AlarmManager::getInstance();
+                if (!mgr.countdownActive()) {
+                    return std::string("当前没有倒计时在运行");
                 }
-                pomo.togglePause();
-                return pomo.getState() == PomodoroManager::PAUSED 
-                    ? std::string("番茄钟已暂停") 
-                    : std::string("番茄钟已恢复");
+                mgr.stopCountdown();
+                return std::string("倒计时已取消");
             });
 
         // ===== 备忘录工具（多条列表模式）=====
@@ -481,15 +520,13 @@ private:
 
         // 添加一条备忘
         mcp_server.AddTool("self.memo.add",
-            "Add a memo / reminder / todo item. It will be persistently displayed on the device screen and survives reboot.\n"
-            "Use when user says: '提醒我下午3点开会', '记住买牛奶', '待办写周报'\n"
+            "Add a memo / todo item (text only, NO reminder). It is stored on the device and survives reboot.\n"
+            "Use when user says: '记住买牛奶', '待办写周报', '帮我记一下...'.\n"
             "Args:\n"
             "  `content`: Short memo text (max ~8 Chinese chars for best display on the small screen)\n"
-            "  `time`: Time label in strict HH:MM 24-hour format (e.g. '07:30', '15:00'). Empty string if no specific time.\n"
-            "Important:\n"
-            "  - You MUST convert relative expressions to HH:MM before calling this tool.\n"
-            "  - Examples: '5分钟后' -> '21:18', '半小时后' -> '21:43', '晚上8点' -> '20:00'.\n"
-            "  - Do NOT pass natural language like '5分钟后' or '明天'.",
+            "  `time`: DEPRECATED and ignored. Timed reminders are now handled by self.alarm.add "
+            "(supports once / daily / weekly). If the user asks to be reminded at a certain time, "
+            "call self.alarm.add instead — do not rely on this field.",
             PropertyList({
                 Property("content", kPropertyTypeString),
                 Property("time", kPropertyTypeString, std::string(""))
@@ -537,7 +574,7 @@ private:
                 if (display_) display_->RefreshMemoDisplay();
                 ESP_LOGI(TAG, "备忘已添加: 内容=%s, 时间=%s",
                          content.c_str(), time_str.c_str());
-                return std::string("已添加备忘: ") + content + "（共" + std::to_string(count) + "条）";
+                return std::string("已添加备忘: ") + content + "（共" + std::to_string(count) + "条）" + (time_str.empty() ? "" : "。注意：备忘不再支持定时提醒，已忽略 time，请用 self.alarm.add");
             });
 
         // 查看所有备忘
@@ -829,13 +866,13 @@ public:
     CustomBoard() : boot_button_(BOOT_BUTTON_GPIO), user_button_(USER_BUTTON_GPIO) {    
         InitializeI2c();
         InitializeSensors();  // 在 I2C 初始化后立即初始化传感器
-        InitializeSdcard();   // SD 卡初始化（白噪音播放需要）
+        InitializeSdcard();   // SD 卡初始化（本地音乐播放需要）
 
-        // 注册白噪音这一路的"让位"回调：在线音乐开始播放时，
-        // Application 会调用它先停掉白噪音，保证同一时刻只有一路外部音频写 codec。
-        Application::GetInstance().RegisterExternalAudioStop(
-            Application::ExternalAudio::kWhiteNoise,
-            []() { PomodoroManager::getInstance().stopWhiteNoise(); });
+        // 载入闹钟与倒计时（NVS 持久化，断电不丢）
+        AlarmManager::getInstance().load();
+        // 说明：原番茄钟的白噪音是外部音频的第二路，番茄钟下线后
+        // 只剩音乐一路写 codec，Application::ExternalAudio 仲裁仍保留，
+        // 便于以后重新引入第二路音频时直接复用。
 
         InitializeButtons();     
         InitializeTools();
