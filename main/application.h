@@ -140,7 +140,37 @@ public:
         // 可选歌词来源：http(s) 远程 LRC，或以 '/' 开头的本地 .lrc 路径
         // （SD 卡本地播放时由 SdMusicLibrary::LrcPathFor 自动配对同名文件）
         std::string lyric_url;
+        // true = 直播流（网络电台）：不按"连续空读"判定播完，断线自动重连
+        bool live = false;
     };
+
+    /**
+     * ===== 网络电台（R0）=====
+     *
+     * 电台本质是"永不结束的 MP3 直播流"，因此复用 MusicPlaybackTask 的
+     * 解码/重采样/输出/界面覆盖层，只有两点不同：
+     *   1. 取流改用 IDF esp_http_client —— 项目自带的 HttpClient 完全不处理
+     *      3xx，而实测公共电台（如 Deutschlandfunk）普遍 302；
+     *   2. 直播不能用"连续 30 次空读（约 3 秒）= 播完"来判断，改为断线重连。
+     *
+     * 内置台单来自 2026-12-30 实测：30 个候选只有 18 个可用，
+     * stream.zeno.fm 系在本网络整体不可达，只能走国内代理。
+     */
+    struct RadioStation {
+        const char* name;
+        const char* url;
+        const char* genre;
+    };
+    static const RadioStation* RadioStations(int& count);
+    bool RadioPlay(int index, std::string& err);   // index<0 = 重播当前台
+    bool RadioNext(std::string& err);
+    bool RadioPrev(std::string& err);
+    void RadioStop();
+    bool IsRadioPlaying() const { return radio_active_.load(); }
+    int RadioIndex() const { return radio_index_; }
+    std::string RadioStatusText() const;
+    std::string RadioListText() const;
+    std::string RadioElapsedText() const;   // 已听时长 HH:MM:SS
     bool PlayMusicPlaylist(const std::vector<MusicTrack>& tracks, size_t start_index = 0);
     bool PlayNextTrack();
     bool PlayPreviousTrack();
@@ -227,12 +257,22 @@ private:
     // 播放队列（music_playback_mutex_ 保护）
     std::vector<MusicTrack> music_playlist_;
     int music_index_ = -1;
+
+    // 网络电台状态
+    std::atomic<bool> radio_active_{false};
+    std::atomic<bool> radio_stop_requested_{false};
+    std::atomic<int> radio_retry_{0};
+    int radio_index_ = -1;
+    bool radio_switching_ = false;   // 切台过程中，不要让重连逻辑插手
+    time_t radio_started_epoch_ = 0; // 用于"已听 HH:MM:SS"
+    void ScheduleRadioReconnect();
     // Internet Archive 搜索任务
     std::atomic<bool> music_search_running_{false};
     TaskHandle_t music_search_task_handle_ = nullptr;
 
     bool PlayMusicFromUrlInternal(const std::string& url, const std::string& title, const std::string& artist,
-                                  const std::string& lyric, const std::string& lyric_url, bool skip_repeat_guard);
+                                  const std::string& lyric, const std::string& lyric_url, bool skip_repeat_guard,
+                                  bool live = false);
     void RunArchiveSearch(std::string keyword, int candidates);
 
     int clock_ticks_ = 0;
@@ -260,7 +300,8 @@ private:
     void InitializeProtocol();
     void ShowActivationCode(const std::string& code, const std::string& message);
     void SetListeningMode(ListeningMode mode);
-    void MusicPlaybackTask(std::string url, std::string title, std::string artist, std::string lyric_url = "");
+    void MusicPlaybackTask(std::string url, std::string title, std::string artist,
+                           std::string lyric_url = "", bool live = false);
     
     // State change handler called by state machine
     void OnStateChanged(DeviceState old_state, DeviceState new_state);

@@ -36,6 +36,7 @@ struct MusicPlaybackTaskArgs {
     std::string title;
     std::string artist;
     std::string lyric_url;
+    bool live = false;
 };
 
 // ===== Internet Archive 兜底搜索用到的轻量 HTTP/字符串工具 =====
@@ -291,6 +292,13 @@ struct MusicSearchArgs {
     int candidates = 6;
 };
 
+// 电台断线重连任务的参数（延迟期间会反复检查用户是否已停止）
+struct RadioRetryArgs {
+    Application* app = nullptr;
+    int index = -1;
+    int delay_ms = 2000;
+};
+
 // ===== 音乐取流抽象：在线 HTTP 流 / 本地 SD 卡文件 =====
 //
 // 解码、声道/重采样、歌词对齐、队列续播、对话页覆盖层全部共用同一套，
@@ -308,6 +316,7 @@ public:
     virtual MusicOpenResult Open() = 0;
     virtual int Read(uint8_t* buf, size_t len) = 0;   // >0 字节数，0 见 ZeroMeansEof，-1 出错
     virtual bool ZeroMeansEof() const = 0;            // 本地文件读到 0 就是真读完
+    virtual bool IsLive() const { return false; }     // 直播：空读不判播完，靠外层重连
     virtual const char* Kind() const = 0;
 };
 
@@ -390,6 +399,81 @@ private:
     }
     std::string url_;
     std::unique_ptr<Http> http_;
+};
+
+// ===== 直播流（网络电台）专用：IDF esp_http_client + 手动跟随 3xx =====
+//
+// 为什么不能复用上面的 HttpMusicStream：项目自带的 HttpClient 只解析状态行/头部/
+// body，源码里完全没有 Location 或 3xx 处理（grep 零命中），而实测公共电台
+// （如 Deutschlandfunk -> f121.rndfnk.com）普遍先 302 再给流。
+// IDF 的 esp_http_client 只在 perform() 里自动跟随重定向，流式 open()+read() 不会，
+// 所以这里显式调用公开的 esp_http_client_set_redirection() 手动跳，最多 4 跳。
+class LiveHttpMusicStream : public MusicStream {
+public:
+    explicit LiveHttpMusicStream(std::string url) : url_(std::move(url)) {}
+    ~LiveHttpMusicStream() override { Close(); }
+
+    MusicOpenResult Open() override {
+        for (int hop = 0; hop <= kMaxRedirect; ++hop) {
+            Close();
+            esp_http_client_config_t cfg = {};
+            cfg.url = url_.c_str();
+            cfg.timeout_ms = 15000;
+            cfg.crt_bundle_attach = esp_crt_bundle_attach;
+            client_ = esp_http_client_init(&cfg);
+            if (client_ == nullptr) {
+                return MusicOpenResult::kConnectFailed;
+            }
+            esp_http_client_set_method(client_, HTTP_METHOD_GET);
+            // 刻意不发 Icy-MetaData:1 —— 实测服务器只有在客户端请求元数据时
+            // 才往音频流里插块，不发就不插，省掉一整块 ICY 解析逻辑。
+            esp_http_client_set_header(client_, "User-Agent", "Mozilla/5.0 Xiaozhi/2.2.2");
+            if (esp_http_client_open(client_, 0) != ESP_OK) {
+                return MusicOpenResult::kConnectFailed;
+            }
+            esp_http_client_fetch_headers(client_);
+            const int status = esp_http_client_get_status_code(client_);
+            if (status < 300 || status >= 400 || hop == kMaxRedirect) {
+                return status == 200 ? MusicOpenResult::kOk : MusicOpenResult::kBadStatus;
+            }
+            // 3xx：把 Location 写回 url_ 后重开（相对路径由 IDF 处理）
+            if (esp_http_client_set_redirection(client_) != ESP_OK) {
+                return MusicOpenResult::kBadStatus;
+            }
+            char* loc = nullptr;
+            if (esp_http_client_get_header(client_, "Location", &loc) == ESP_OK &&
+                loc != nullptr && loc[0] != '\0') {
+                url_ = loc;
+            }
+            ESP_LOGW(TAG, "电台重定向到 %s", url_.c_str());
+        }
+        return MusicOpenResult::kBadStatus;
+    }
+
+    int Read(uint8_t* buf, size_t len) override {
+        if (client_ == nullptr) {
+            return -1;
+        }
+        const int n = esp_http_client_read(client_, reinterpret_cast<char*>(buf),
+                                           static_cast<int>(len));
+        return n;   // 0 = 暂时没有数据，由 IsLive() 决定不算播完
+    }
+
+    bool ZeroMeansEof() const override { return false; }
+    bool IsLive() const override { return true; }
+    const char* Kind() const override { return "live"; }
+
+private:
+    void Close() {
+        if (client_ != nullptr) {
+            esp_http_client_close(client_);
+            esp_http_client_cleanup(client_);
+            client_ = nullptr;
+        }
+    }
+    static constexpr int kMaxRedirect = 4;
+    std::string url_;
+    esp_http_client_handle_t client_ = nullptr;
 };
 }  // namespace
 
@@ -1620,7 +1704,7 @@ std::string Application::GetMusicStatusText() {
 
 bool Application::PlayMusicFromUrlInternal(const std::string& url, const std::string& title, const std::string& artist,
                                            const std::string& lyric, const std::string& lyric_url,
-                                           bool skip_repeat_guard) {
+                                           bool skip_repeat_guard, bool live) {
     if (url.empty()) {
         return false;
     }
@@ -1712,11 +1796,13 @@ bool Application::PlayMusicFromUrlInternal(const std::string& url, const std::st
     args->artist = display_artist;
     // 优先使用直接歌词文本；如果为空则把 lyric_url 传给播放任务，让它自行拉取
     args->lyric_url = lyric.empty() ? lyric_url : "";
+    args->live = live;
 
     BaseType_t created = xTaskCreate([](void* arg) {
         std::unique_ptr<MusicPlaybackTaskArgs> task_args(static_cast<MusicPlaybackTaskArgs*>(arg));
         task_args->app->MusicPlaybackTask(std::move(task_args->url), std::move(task_args->title),
-                                          std::move(task_args->artist), std::move(task_args->lyric_url));
+                                          std::move(task_args->artist), std::move(task_args->lyric_url),
+                                          task_args->live);
         vTaskDelete(nullptr);
     }, "music_playback", 12288, args, 3, &music_playback_task_handle_);
 
@@ -1732,7 +1818,8 @@ bool Application::PlayMusicFromUrlInternal(const std::string& url, const std::st
     return true;
 }
 
-void Application::MusicPlaybackTask(std::string url, std::string title, std::string artist, std::string lyric_url) {
+void Application::MusicPlaybackTask(std::string url, std::string title, std::string artist,
+                                    std::string lyric_url, bool live) {
     auto& board = Board::GetInstance();
     auto display = board.GetDisplay();
     auto codec = board.GetAudioCodec();
@@ -1805,9 +1892,15 @@ void Application::MusicPlaybackTask(std::string url, std::string title, std::str
     size_t total_output_samples = 0;
 
     const bool local_source = IsLocalMusicPath(url);
-    std::unique_ptr<MusicStream> stream = local_source
-        ? std::unique_ptr<MusicStream>(new FileMusicStream(NormalizeMusicPath(url)))
-        : std::unique_ptr<MusicStream>(new HttpMusicStream(network, url));
+    std::unique_ptr<MusicStream> stream;
+    if (live) {
+        // 电台：必须能跟随 302，且空读不能当播完
+        stream.reset(new LiveHttpMusicStream(url));
+    } else if (local_source) {
+        stream.reset(new FileMusicStream(NormalizeMusicPath(url)));
+    } else {
+        stream.reset(new HttpMusicStream(network, url));
+    }
     do {
         const MusicOpenResult opened = stream->Open();
         if (opened != MusicOpenResult::kOk) {
@@ -1878,14 +1971,16 @@ void Application::MusicPlaybackTask(std::string url, std::string title, std::str
             }
             if (read_bytes == 0) {
                 // 本地文件读到 0 就是真的结束；HTTP 空读可能是网络抖动，
-                // 要连续 kMaxZeroReads 次（约 3 秒）才判定播完
+                // 要连续 kMaxZeroReads 次（约 3 秒）才判定播完。
+                // 直播（电台）例外：空读永远不算播完，交给外层重连处理，
+                // 否则一次 3 秒抖动就会被当成"这首歌放完了"去切下一首。
                 if (stream->ZeroMeansEof()) {
                     ESP_LOGI(TAG, "本地文件读取完毕");
                     playback_finished = true;
                     break;
                 }
                 zero_read_count++;
-                if (zero_read_count >= kMaxZeroReads) {
+                if (!stream->IsLive() && zero_read_count >= kMaxZeroReads) {
                     ESP_LOGI(TAG, "音乐流读取结束（连续空读 %d 次）", zero_read_count);
                     playback_finished = true;
                     break;
@@ -1894,6 +1989,7 @@ void Application::MusicPlaybackTask(std::string url, std::string title, std::str
                 continue;
             }
             zero_read_count = 0;
+            radio_retry_.store(0);   // 有数据进来就说明链路通，退避归零
             total_read_bytes += static_cast<size_t>(read_bytes);
 
             esp_audio_simple_dec_raw_t raw = {
@@ -2088,6 +2184,12 @@ void Application::MusicPlaybackTask(std::string url, std::string title, std::str
                  static_cast<unsigned>(total_output_samples));
         return;
     }
+    // 电台直播：不是用户主动停的，就自动重连（指数退避），
+    // 不进入"下一首"逻辑 —— 电台没有队列续播的概念
+    if (live && radio_active_.load() && !radio_stop_requested_.load()) {
+        ScheduleRadioReconnect();
+        return;
+    }
     if (playback_failed) {
         ESP_LOGW(TAG, "音乐播放失败，累计读取=%u bytes, 输出=%u samples",
                  static_cast<unsigned>(total_read_bytes),
@@ -2147,6 +2249,9 @@ void Application::MusicPlaybackTask(std::string url, std::string title, std::str
 }
 
 void Application::StopMusicPlayback(bool clear_lyric) {
+    // 电台也走这条停止路径：先置停止标志，让可能正在等待的重连任务自行退出
+    radio_stop_requested_.store(true);
+    radio_active_.store(false);
     TaskHandle_t handle = nullptr;
     {
         std::lock_guard<std::mutex> lock(music_playback_mutex_);
@@ -2325,6 +2430,172 @@ void Application::RunArchiveSearch(std::string keyword, int candidates) {
             display->SetChatMessage("system", "音乐开始播放失败，请稍后重试");
         }
     });
+}
+
+// ===== 网络电台（R0）=====
+//
+// 台单来自 2026-12-30 从本设备所在局域网的实测结果（30 个候选里 18 个可用）。
+// 挑选原则：优先国内可达 CDN、内容多样、https、无 302（有 302 的靠
+// LiveHttpMusicStream 手动跟随）、码率不高（64~128k 省带宽）。
+// 已知不可用：stream.zeno.fm 直连全部超时（只能走 breezeradio.com.cn 国内代理）、
+// 央视/江苏/清晨等若干 qtfm 频道号已 404 或连接失败。
+const Application::RadioStation* Application::RadioStations(int& count) {
+    static const RadioStation kList[] = {
+        {"央广 CRI 国际新闻",   "https://lhttp.qtfm.cn/live/20500172/64k.mp3",                        "新闻"},
+        {"央广 50首经典古典",   "https://lhttp-hw.qtfm.cn/live/5022308/64k.mp3",                       "古典"},
+        {"安徽小说评书",        "https://lhttp.qtfm.cn/live/1951/64k.mp3",                             "评书"},
+        {"德云社相声",          "https://proxy.breezeradio.com.cn/proxy/audio?url=https%3A%2F%2Fstream.zeno.fm%2Fyqawwmweq8mtv", "相声"},
+        {"Big B 亚洲音乐",      "https://antares.dribbcast.com/proxy/apop?mp=/s",                      "流行"},
+        {"REPLAY NEWS 中文",    "https://replaynewszh.ice.infomaniak.ch/replaynewszh-128.mp3",         "资讯"},
+        {"Heart 80s",           "https://media-ssl.musicradio.com/Heart80sMP3",                        "欧美老歌"},
+        {"Europe 1",            "https://europe1.lmn.fm/europe1.mp3",                                  "法语新闻"},
+        {"BBC 世界服务",        "https://stream.live.vc.bbcmedia.co.uk/bbc_world_service",             "英语新闻"},
+    };
+    count = static_cast<int>(sizeof(kList) / sizeof(kList[0]));
+    return kList;
+}
+
+void Application::ScheduleRadioReconnect() {
+    const int attempt = radio_retry_.fetch_add(1) + 1;
+    const int shift = attempt > 4 ? 4 : attempt;
+    int delay_ms = (1 << shift) * 1000;   // 2s,4s,8s,16s,16s...
+    if (delay_ms > 20000) {
+        delay_ms = 20000;
+    }
+    ESP_LOGW(TAG, "电台断线，%d 秒后重连（第 %d 次）", delay_ms / 1000, attempt);
+
+    auto* args = new RadioRetryArgs{this, radio_index_, delay_ms};
+    if (xTaskCreate([](void* p) {
+            std::unique_ptr<RadioRetryArgs> a(static_cast<RadioRetryArgs*>(p));
+            int waited = 0;
+            while (waited < a->delay_ms) {
+                vTaskDelay(pdMS_TO_TICKS(500));
+                waited += 500;
+                // 等待期间用户可能已经停止或开始对讲
+                if (!a->app->radio_active_.load() || a->app->radio_stop_requested_.load()) {
+                    vTaskDelete(nullptr);
+                    return;
+                }
+            }
+            if (!a->app->radio_active_.load() || a->app->radio_stop_requested_.load()) {
+                vTaskDelete(nullptr);
+                return;
+            }
+            std::string err;
+            a->app->RadioPlay(a->index, err);
+            vTaskDelete(nullptr);
+        }, "radio_rc", 4096, args, 2, nullptr) != pdPASS) {
+        delete args;
+        ESP_LOGE(TAG, "电台重连任务创建失败");
+    }
+}
+
+bool Application::RadioPlay(int index, std::string& err) {
+    int n = 0;
+    const RadioStation* st = RadioStations(n);
+    if (n <= 0) {
+        err = "没有内置电台频道";
+        return false;
+    }
+    if (index < 0) {
+        index = (radio_index_ < 0) ? 0 : radio_index_;
+    }
+    if (index >= n) {
+        err = "频道序号超出范围，共 " + std::to_string(n) + " 个台";
+        return false;
+    }
+
+    // 先停掉当前播放（含可能正在等待的重连任务），再置电台状态
+    StopMusicPlayback(false);
+    radio_retry_.store(0);
+    radio_stop_requested_.store(false);
+    radio_active_.store(true);
+    radio_index_ = index;
+    radio_started_epoch_ = time(nullptr);
+
+    if (!PlayMusicFromUrlInternal(st[index].url, st[index].name, st[index].genre,
+                                  "", "", true, /*live=*/true)) {
+        radio_active_.store(false);
+        radio_index_ = -1;
+        err = "电台启动失败：音频输出可能被占用";
+        return false;
+    }
+    ESP_LOGI(TAG, "📻 电台播放: %s (%s)", st[index].name, st[index].genre);
+    return true;
+}
+
+bool Application::RadioNext(std::string& err) {
+    int n = 0;
+    RadioStations(n);
+    if (n <= 0) {
+        err = "没有内置电台频道";
+        return false;
+    }
+    const int cur = (radio_index_ < 0) ? -1 : radio_index_;
+    return RadioPlay((cur + 1 + n) % n, err);
+}
+
+bool Application::RadioPrev(std::string& err) {
+    int n = 0;
+    RadioStations(n);
+    if (n <= 0) {
+        err = "没有内置电台频道";
+        return false;
+    }
+    const int cur = (radio_index_ < 0) ? 0 : radio_index_;
+    return RadioPlay((cur - 1 + n) % n, err);
+}
+
+void Application::RadioStop() {
+    radio_stop_requested_.store(true);
+    radio_active_.store(false);
+    radio_index_ = -1;
+    radio_started_epoch_ = 0;
+    StopMusicPlayback();
+}
+
+std::string Application::RadioStatusText() const {
+    int n = 0;
+    const RadioStation* st = RadioStations(n);
+    if (!radio_active_.load() || radio_index_ < 0 || radio_index_ >= n) {
+        return std::string("电台未播放，共 ") + std::to_string(n) + " 个内置频道";
+    }
+    const long long elapsed = static_cast<long long>(time(nullptr)) -
+                              static_cast<long long>(radio_started_epoch_);
+    const long long secs = elapsed < 0 ? 0 : elapsed;
+    char buf[160];
+    snprintf(buf, sizeof(buf), "正在收听：%s（%s），已播放 %02d:%02d:%02d，直播中",
+             st[radio_index_].name, st[radio_index_].genre,
+             static_cast<int>(secs / 3600), static_cast<int>((secs / 60) % 60),
+             static_cast<int>(secs % 60));
+    return std::string(buf);
+}
+
+std::string Application::RadioElapsedText() const {
+    if (!radio_active_.load() || radio_started_epoch_ == 0) {
+        return std::string("00:00:00");
+    }
+    long long secs = static_cast<long long>(time(nullptr)) -
+                     static_cast<long long>(radio_started_epoch_);
+    if (secs < 0) {
+        secs = 0;
+    }
+    char buf[16];
+    snprintf(buf, sizeof(buf), "%02d:%02d:%02d",
+             static_cast<int>(secs / 3600), static_cast<int>((secs / 60) % 60),
+             static_cast<int>(secs % 60));
+    return std::string(buf);
+}
+
+std::string Application::RadioListText() const {
+    int n = 0;
+    const RadioStation* st = RadioStations(n);
+    std::string out = "内置电台共 " + std::to_string(n) + " 个：";
+    for (int i = 0; i < n; ++i) {
+        out += "；";
+        out += std::to_string(i + 1) + ". " + st[i].name + "（" + st[i].genre + "）";
+    }
+    return out;
 }
 
 void Application::UpdateMusicLyric(const std::string& lyric) {

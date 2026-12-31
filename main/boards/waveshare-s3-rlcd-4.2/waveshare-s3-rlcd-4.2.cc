@@ -354,10 +354,11 @@ private:
         // ===== 屏幕切换工具（语音可调用）=====
         mcp_server.AddTool(
             "self.disp.switch",
-            "Switch display page between standby clock, conversation, and alarm/countdown.\n"
-            "Use when user says: '切到音乐页', '打开天气页', '切换屏幕', '打开闹钟页面', '看看倒计时', 'switch screen'.\n"
+            "Switch display page between standby clock, conversation, alarm/countdown, and radio.\n"
+            "Use when user says: '切到音乐页', '打开天气页', '切换屏幕', '打开闹钟页面', '看看倒计时', "
+            "'打开电台页面', 'switch screen'.\n"
             "Args:\n"
-            "  `mode`: 'toggle' | 'music' | 'weather' | 'alarm' (default: 'toggle')",
+            "  `mode`: 'toggle' | 'music' | 'weather' | 'alarm' | 'radio' (default: 'toggle')",
             PropertyList({
                 Property("mode", kPropertyTypeString, std::string("toggle"))
             }),
@@ -385,12 +386,15 @@ private:
                     display_->SwitchToWeatherPage();
                 } else if (mode == "alarm") {
                     display_->SwitchToAlarmPage();
+                } else if (mode == "radio") {
+                    display_->SwitchToRadioPage();
                 } else {
-                    return std::string("参数 mode 无效，请使用 toggle/music/weather/alarm");
+                    return std::string("参数 mode 无效，请使用 toggle/music/weather/alarm/radio");
                 }
 
-                if (display_->IsMusicMode()) return std::string("已切换到音乐页");
+                if (display_->IsMusicMode()) return std::string("已切换到对话页");
                 if (display_->IsAlarmMode()) return std::string("已切换到闹钟/倒计时页");
+                if (display_->IsRadioMode()) return std::string("已切换到网络电台页");
                 return std::string("已切换到天气页");
             }
         );
@@ -513,6 +517,118 @@ private:
                 }
                 mgr.stopCountdown();
                 return std::string("倒计时已取消");
+            });
+
+        mcp_server.AddTool("self.radio.play",
+            "Play an internet radio station from the built-in list on the device.\\n"
+            "Use when user says: '播放电台', '听广播', '放央广新闻', '播放第3个电台'.\\n"
+            "Args:\\n"
+            "  `keyword`: station name or genre substring (e.g. '新闻', '古典', 'BBC'); empty = current.\\n"
+            "  `index`: 1-based channel number; 0 means unused (default 0).\\n"
+            "If keyword is given and index is 0, the built-in list is matched by name/genre.",
+            PropertyList({
+                Property("keyword", kPropertyTypeString, std::string("")),
+                Property("index", kPropertyTypeInteger, 0, 0, 16)
+            }),
+            [this](const PropertyList& properties) -> ReturnValue {
+                auto keyword = properties["keyword"].value<std::string>();
+                int index = properties["index"].value<int>();
+
+                int n = 0;
+                const auto* st = Application::RadioStations(n);
+                int pick = -1;
+                if (index > 0) {
+                    if (index > n) {
+                        return std::string("频道序号超出范围，共 " + std::to_string(n) + " 个");
+                    }
+                    pick = index - 1;
+                } else if (!keyword.empty()) {
+                    for (int i = 0; i < n; ++i) {
+                        if (std::string(st[i].name).find(keyword) != std::string::npos ||
+                            std::string(st[i].genre).find(keyword) != std::string::npos) {
+                            pick = i;
+                            break;
+                        }
+                    }
+                    if (pick < 0) {
+                        return std::string("内置电台里没有匹配「") + keyword + "」的频道，可先问「有哪些电台」";
+                    }
+                } else {
+                    pick = -1;   // 重播当前台
+                }
+
+                std::string err;
+                if (!Application::GetInstance().RadioPlay(pick, err)) {
+                    return err;
+                }
+                if (display_) {
+                    display_->NotifyUserActivity();
+                    display_->SwitchToRadioPage();
+                }
+                const int shown = (pick >= 0) ? pick : Application::GetInstance().RadioIndex();
+                std::string nm = (shown >= 0 && shown < n) ? st[shown].name : "电台";
+                return std::string("正在播放：") + nm;
+            });
+
+        mcp_server.AddTool("self.radio.next",
+            "Switch to the next radio station in the built-in list.\\n"
+            "Use when user says: '下一台', '换个台', '换台'.",
+            PropertyList(),
+            [this](const PropertyList&) -> ReturnValue {
+                std::string err;
+                if (!Application::GetInstance().RadioNext(err)) {
+                    return err;
+                }
+                if (display_) display_->SwitchToRadioPage();
+                int n = 0;
+                const auto* st = Application::RadioStations(n);
+                int idx = Application::GetInstance().RadioIndex();
+                return std::string("已切到：") + ((idx >= 0 && idx < n) ? st[idx].name : "电台");
+            });
+
+        mcp_server.AddTool("self.radio.prev",
+            "Switch to the previous radio station in the built-in list.\\n"
+            "Use when user says: '上一台', '回到上一个台'.",
+            PropertyList(),
+            [this](const PropertyList&) -> ReturnValue {
+                std::string err;
+                if (!Application::GetInstance().RadioPrev(err)) {
+                    return err;
+                }
+                if (display_) display_->SwitchToRadioPage();
+                int n = 0;
+                const auto* st = Application::RadioStations(n);
+                int idx = Application::GetInstance().RadioIndex();
+                return std::string("已切到：") + ((idx >= 0 && idx < n) ? st[idx].name : "电台");
+            });
+
+        mcp_server.AddTool("self.radio.stop",
+            "Stop internet radio playback.\\n"
+            "Use when user says: '停止电台', '别放电台了', '关掉广播', 'stop radio'.",
+            PropertyList(),
+            [](const PropertyList&) -> ReturnValue {
+                auto& app = Application::GetInstance();
+                if (!app.IsRadioPlaying()) {
+                    return std::string("电台当前没有在播放");
+                }
+                app.RadioStop();
+                return std::string("电台已停止");
+            });
+
+        mcp_server.AddTool("self.radio.list",
+            "List the built-in radio stations with index and genre.\\n"
+            "Use when user asks: '有哪些电台', '电台列表', '能听什么广播'.",
+            PropertyList(),
+            [](const PropertyList&) -> ReturnValue {
+                return Application::GetInstance().RadioListText();
+            });
+
+        mcp_server.AddTool("self.radio.status",
+            "Get what radio station is playing and how long.\\n"
+            "Use when user asks: '现在放的什么电台', '这是哪个台'.",
+            PropertyList(),
+            [](const PropertyList&) -> ReturnValue {
+                return Application::GetInstance().RadioStatusText();
             });
 
         // ===== 备忘录工具（多条列表模式）=====

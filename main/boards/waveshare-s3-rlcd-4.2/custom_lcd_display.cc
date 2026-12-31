@@ -101,11 +101,12 @@ CustomLcdDisplay::CustomLcdDisplay(esp_lcd_panel_io_handle_t panel_io,
         return;
     }
 
-    // 4. 创建天气页 + 对话页 + 闹钟/倒计时页 UI
-    ESP_LOGI(TAG, "创建天气页 + 对话页 + 闹钟/倒计时页 UI");
+    // 4. 创建天气页 + 对话页 + 闹钟/倒计时页 + 电台页 UI
+    ESP_LOGI(TAG, "创建天气页 + 对话页 + 闹钟/倒计时页 + 电台页 UI");
     SetupWeatherUI();
     SetupMusicUI();
     SetupAlarmUI();
+    SetupRadioUI();
     // 告诉显示框架：当前自定义 UI 已经初始化完成
     // 否则基类的 SetStatus/ShowNotification 会一直误判为“UI 未准备好”
     setup_ui_called_ = true;
@@ -123,9 +124,9 @@ CustomLcdDisplay::CustomLcdDisplay(esp_lcd_panel_io_handle_t panel_io,
     lv_obj_invalidate(lv_screen_active());
     lv_refr_now(display_);
     lvgl_port_unlock();
-    ESP_LOGI(TAG, "首帧强制刷新完成: mode=%d weather=%p music=%p alarm=%p",
+    ESP_LOGI(TAG, "首帧强制刷新完成: mode=%d weather=%p music=%p alarm=%p radio=%p",
              static_cast<int>(display_mode_), (void*)weather_page_,
-             (void*)music_page_, (void*)alarm_page_);
+             (void*)music_page_, (void*)alarm_page_, (void*)radio_page_);
 }
 
 CustomLcdDisplay::~CustomLcdDisplay() {
@@ -373,14 +374,21 @@ void CustomLcdDisplay::RenderChatHistory(bool jump_to_bottom) {
         chat_scroll_y_ = (y > 0) ? y : 0;
     }
 
-    // 闹钟/倒计时页的 AI 框同步渲染。该框只有约 4 行，
-    // 因此不做"一行一步"慢滚，直接贴底保证最新内容可见。
+    // 闹钟页与电台页的 AI 框同步渲染（都只有约 4 行，直接贴底保证最新可见）
     if (alarm_chat_label_ != nullptr) {
         lv_label_set_long_mode(alarm_chat_label_, LV_LABEL_LONG_WRAP);
         lv_label_set_text(alarm_chat_label_, chat_history_.c_str());
         if (alarm_chat_scroll_ != nullptr) {
             lv_obj_update_layout(alarm_chat_scroll_);
             lv_obj_scroll_to_y(alarm_chat_scroll_, LV_COORD_MAX, LV_ANIM_OFF);
+        }
+    }
+    if (radio_chat_label_ != nullptr) {
+        lv_label_set_long_mode(radio_chat_label_, LV_LABEL_LONG_WRAP);
+        lv_label_set_text(radio_chat_label_, chat_history_.c_str());
+        if (radio_chat_scroll_ != nullptr) {
+            lv_obj_update_layout(radio_chat_scroll_);
+            lv_obj_scroll_to_y(radio_chat_scroll_, LV_COORD_MAX, LV_ANIM_OFF);
         }
     }
 }
@@ -419,6 +427,12 @@ void CustomLcdDisplay::ResetChatHistoryInternal() {
     }
     if (alarm_chat_scroll_ != nullptr) {
         lv_obj_scroll_to_y(alarm_chat_scroll_, 0, LV_ANIM_OFF);
+    }
+    if (radio_chat_label_ != nullptr) {
+        lv_label_set_text(radio_chat_label_, "");
+    }
+    if (radio_chat_scroll_ != nullptr) {
+        lv_obj_scroll_to_y(radio_chat_scroll_, 0, LV_ANIM_OFF);
     }
 }
 
@@ -471,7 +485,8 @@ void CustomLcdDisplay::ShowSystemInfoText(const char* text) {
 
 void CustomLcdDisplay::SetChatMessage(const char* role, const char* content) {
     DisplayLockGuard lock(this);
-    if (chat_status_label_ == nullptr && music_chat_status_label_ == nullptr && alarm_chat_label_ == nullptr) return;
+    if (chat_status_label_ == nullptr && music_chat_status_label_ == nullptr &&
+        alarm_chat_label_ == nullptr && radio_chat_label_ == nullptr) return;
     if (!content || strlen(content) == 0) return;
 
     const std::string text = NormalizeChatText(content);
@@ -541,6 +556,8 @@ void CustomLcdDisplay::SetChatMessage(const char* role, const char* content) {
     // 番茄钟页仍是单条状态文案，直接更新
     // 闹钟/倒计时页的 AI 框（同样复用历史缓冲，保证三页内容一致）
     UpdateConversationLabel(alarm_chat_label_, alarm_chat_scroll_, text);
+    // 电台页的 AI 框
+    UpdateConversationLabel(radio_chat_label_, radio_chat_scroll_, text);
 }
 
 void CustomLcdDisplay::SetEmotion(const char* emotion) {
@@ -671,6 +688,7 @@ void CustomLcdDisplay::ApplyDisplayMode() {
     if (weather_page_) lv_obj_add_flag(weather_page_, LV_OBJ_FLAG_HIDDEN);
     if (music_page_) lv_obj_add_flag(music_page_, LV_OBJ_FLAG_HIDDEN);
     if (alarm_page_) lv_obj_add_flag(alarm_page_, LV_OBJ_FLAG_HIDDEN);
+    if (radio_page_) lv_obj_add_flag(radio_page_, LV_OBJ_FLAG_HIDDEN);
 
     // 显示当前页面
     switch (display_mode_) {
@@ -692,6 +710,16 @@ void CustomLcdDisplay::ApplyDisplayMode() {
                 alarm_view_mode_ = -1;
             }
             break;
+        case MODE_RADIO:
+            if (radio_page_) {
+                lv_obj_remove_flag(radio_page_, LV_OBJ_FLAG_HIDDEN);
+                shown_radio_name_.clear();
+                shown_radio_meta_.clear();
+                shown_radio_elapsed_.clear();
+                shown_radio_list_.clear();
+                shown_radio_hint_.clear();
+            }
+            break;
     }
 }
 
@@ -702,11 +730,13 @@ void CustomLcdDisplay::CycleDisplayMode() {
     // 用户手动切页 = 显式意图，取消“对话结束后自动回待机”的待办，
     // 否则下一轮空闲就会把用户手动选的页面抢回去。
     auto_chat_page_ = false;
-    // 三页循环：待机大时钟 → 对话 → 闹钟/倒计时 → 待机
+    radio_page_engaged_ = false;
+    // 四页循环：待机大时钟 → 对话 → 闹钟/倒计时 → 电台 → 待机
     switch (display_mode_) {
         case MODE_WEATHER:  display_mode_ = MODE_MUSIC; break;
         case MODE_MUSIC:    display_mode_ = MODE_ALARM; break;
-        case MODE_ALARM:    display_mode_ = MODE_WEATHER; break;
+        case MODE_ALARM:    display_mode_ = MODE_RADIO; break;
+        case MODE_RADIO:    display_mode_ = MODE_WEATHER; break;
     }
     ApplyDisplayMode();
     const char* name = "未知";
@@ -714,6 +744,7 @@ void CustomLcdDisplay::CycleDisplayMode() {
         case MODE_WEATHER:  name = "待机大时钟"; break;
         case MODE_MUSIC:    name = "对话页"; break;
         case MODE_ALARM:    name = "闹钟/倒计时"; break;
+        case MODE_RADIO:    name = "网络电台"; break;
     }
     ESP_LOGI(TAG, "页面切换: %s", name);
 }
@@ -1042,6 +1073,97 @@ void CustomLcdDisplay::UpdateAlarmPageInternal() {
         lv_label_set_long_mode(alarm_list_label_, LV_LABEL_LONG_WRAP);
         lv_label_set_text(alarm_list_label_, list.c_str());
         shown_alarm_list_ = list;
+    }
+}
+
+// ===== 网络电台页 =====
+
+void CustomLcdDisplay::SwitchToRadioPage() {
+    DisplayLockGuard lock(this);
+    // 电台页由播放动作显式进入，不参与"对话结束自动回待机"的抢占
+    auto_chat_page_ = false;
+    radio_page_engaged_ = true;
+    if (display_mode_ != MODE_RADIO) {
+        display_mode_ = MODE_RADIO;
+        ApplyDisplayMode();
+        ESP_LOGI(TAG, "切换到网络电台页");
+    }
+}
+
+// 要求调用者已持有 DisplayLock。两态：播放中显示台名/类型/已听时长，
+// 未播放显示频道列表。所有写入都带"值没变不重绘"判断。
+void CustomLcdDisplay::UpdateRadioPageInternal() {
+    auto& app = Application::GetInstance();
+    const bool playing = app.IsRadioPlaying();
+
+    if (radio_name_label_) {
+        playing ? lv_obj_remove_flag(radio_name_label_, LV_OBJ_FLAG_HIDDEN)
+                : lv_obj_add_flag(radio_name_label_, LV_OBJ_FLAG_HIDDEN);
+    }
+    if (radio_meta_label_) {
+        playing ? lv_obj_remove_flag(radio_meta_label_, LV_OBJ_FLAG_HIDDEN)
+                : lv_obj_add_flag(radio_meta_label_, LV_OBJ_FLAG_HIDDEN);
+    }
+    if (radio_elapsed_label_) {
+        playing ? lv_obj_remove_flag(radio_elapsed_label_, LV_OBJ_FLAG_HIDDEN)
+                : lv_obj_add_flag(radio_elapsed_label_, LV_OBJ_FLAG_HIDDEN);
+    }
+    if (radio_list_label_) {
+        playing ? lv_obj_add_flag(radio_list_label_, LV_OBJ_FLAG_HIDDEN)
+                : lv_obj_remove_flag(radio_list_label_, LV_OBJ_FLAG_HIDDEN);
+    }
+
+    int n = 0;
+    const auto* st = Application::RadioStations(n);
+    const int idx = app.RadioIndex();
+
+    if (playing && idx >= 0 && idx < n) {
+        const std::string name = st[idx].name;
+        if (radio_name_label_ && shown_radio_name_ != name) {
+            lv_label_set_text(radio_name_label_, name.c_str());
+            shown_radio_name_ = name;
+        }
+        char meta[64];
+        snprintf(meta, sizeof(meta), "%s · ● 直播中", st[idx].genre);
+        if (radio_meta_label_ && shown_radio_meta_ != meta) {
+            lv_label_set_text(radio_meta_label_, meta);
+            shown_radio_meta_ = meta;
+        }
+        char el[48];
+        snprintf(el, sizeof(el), "已听 %s", app.RadioElapsedText().c_str());
+        if (radio_elapsed_label_ && shown_radio_elapsed_ != el) {
+            lv_label_set_text(radio_elapsed_label_, el);
+            shown_radio_elapsed_ = el;
+        }
+        const char* hint = "说「下一台」切台 · 「停止播放」关闭";
+        if (radio_hint_label_ && shown_radio_hint_ != hint) {
+            lv_label_set_text(radio_hint_label_, hint);
+            shown_radio_hint_ = hint;
+        }
+        return;
+    }
+
+    // 未播放：列频道（最多 6 行，超出提示总数）
+    std::string list;
+    const int shown = (n < 6) ? n : 6;
+    for (int i = 0; i < shown; ++i) {
+        if (i > 0) {
+            list += "\n";
+        }
+        list += std::to_string(i + 1) + ". " + st[i].name + "（" + st[i].genre + "）";
+    }
+    if (n > shown) {
+        list += "\n… 共 " + std::to_string(n) + " 个频道";
+    }
+    if (radio_list_label_ && shown_radio_list_ != list) {
+        lv_label_set_long_mode(radio_list_label_, LV_LABEL_LONG_WRAP);
+        lv_label_set_text(radio_list_label_, list.c_str());
+        shown_radio_list_ = list;
+    }
+    const char* hint = playing ? "" : "说「播放电台」开始收听";
+    if (radio_hint_label_ && shown_radio_hint_ != hint) {
+        lv_label_set_text(radio_hint_label_, hint);
+        shown_radio_hint_ = hint;
     }
 }
 

@@ -35,6 +35,7 @@ private:
         MODE_WEATHER = 0,
         MODE_MUSIC = 1,
         MODE_ALARM = 2,
+        MODE_RADIO = 3,
     };
     DisplayMode display_mode_ = MODE_WEATHER;
 
@@ -48,6 +49,7 @@ private:
     lv_obj_t *weather_page_ = nullptr;
     lv_obj_t *music_page_ = nullptr;
     lv_obj_t *alarm_page_ = nullptr;
+    lv_obj_t *radio_page_ = nullptr;
 
     // ===== 天气站 UI 组件 =====
     // 状态栏（右上角浮动胶囊）
@@ -114,6 +116,26 @@ private:
     int shown_alarm_progress_ = -1000;
     int alarm_view_mode_ = -1;      // -1 未初始化 / 0 闹钟列表 / 1 倒计时 / 2 响铃
 
+    // ===== 网络电台页 =====
+    lv_obj_t *radio_time_label_ = nullptr;
+    lv_obj_t *radio_date_label_ = nullptr;
+    lv_obj_t *radio_wifi_icon_img_ = nullptr;
+    lv_obj_t *radio_battery_icon_img_ = nullptr;
+    lv_obj_t *radio_battery_pct_label_ = nullptr;
+    lv_obj_t *radio_name_label_ = nullptr;     // 当前台名（24px）
+    lv_obj_t *radio_meta_label_ = nullptr;     // 类型 / 直播状态
+    lv_obj_t *radio_elapsed_label_ = nullptr;  // 已听时长
+    lv_obj_t *radio_list_label_ = nullptr;     // 未播放时的频道列表
+    lv_obj_t *radio_hint_label_ = nullptr;     // 操作提示
+    lv_obj_t *radio_chat_scroll_ = nullptr;
+    lv_obj_t *radio_chat_label_ = nullptr;
+    std::string shown_radio_name_;
+    std::string shown_radio_meta_;
+    std::string shown_radio_elapsed_;
+    std::string shown_radio_list_;
+    std::string shown_radio_hint_;
+    bool radio_page_engaged_ = false;   // true = 因播放电台而停在电台页
+
     // 图片图标（不能用基类的 label，因为我们用 lv_image 而不是 Font Awesome 文字）
     lv_obj_t *wifi_icon_img_ = nullptr;
     lv_obj_t *battery_icon_img_ = nullptr;
@@ -178,10 +200,11 @@ private:
     // LVGL flush 回调（将 RGB565 转换为 1-bit 并刷新到 RLCD）
     static void Lvgl_flush_cb(lv_display_t * disp, const lv_area_t * area, uint8_t * color_p);
 
-    // UI 创建（实现在 weather_ui.cc / music_ui.cc / alarm_ui.cc）
+    // UI 创建（实现在 weather_ui.cc / music_ui.cc / alarm_ui.cc / radio_ui.cc）
     void SetupWeatherUI();
     void SetupMusicUI();
     void SetupAlarmUI();
+    void SetupRadioUI();
     void ApplyDisplayMode();
 
     // 给基类创建隐藏的占位控件（status_label_ / notification_label_ /
@@ -254,6 +277,11 @@ public:
 
     // 闹钟 / 倒计时页刷新（要求调用者已持有 DisplayLock，由 DataUpdateTask 每秒调用）
     void UpdateAlarmPageInternal();
+
+    bool IsRadioMode() const { return display_mode_ == MODE_RADIO; }
+    void SwitchToRadioPage();
+    // 电台页刷新（同样要求已持锁）
+    void UpdateRadioPageInternal();
 };
 
 #endif

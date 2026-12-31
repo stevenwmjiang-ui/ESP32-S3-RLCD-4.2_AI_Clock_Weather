@@ -342,13 +342,15 @@ void CustomLcdDisplay::DataUpdateTask(void *arg) {
                 if (self->time_label_) lv_label_set_text(self->time_label_, time_buf);
                 if (self->music_time_label_) lv_label_set_text(self->music_time_label_, time_buf);
                 if (self->alarm_time_label_) lv_label_set_text(self->alarm_time_label_, time_buf);
-                // 闹钟页状态栏日期带星期（中文短名，避免依赖 locale 的 %a）
-                if (self->alarm_date_label_) {
+                if (self->radio_time_label_) lv_label_set_text(self->radio_time_label_, time_buf);
+                // 闹钟/电台页状态栏日期带星期（中文短名，避免依赖 locale 的 %a）
+                char adate[32];
+                strftime(adate, sizeof(adate), "%Y.%m.%d", &timeinfo);
+                {
                     static const char* kWeekCn[7] = {"周日", "周一", "周二", "周三", "周四", "周五", "周六"};
-                    char adate[32];
-                    strftime(adate, sizeof(adate), "%Y.%m.%d", &timeinfo);
                     std::string dt = std::string(adate) + " " + kWeekCn[timeinfo.tm_wday % 7];
-                    lv_label_set_text(self->alarm_date_label_, dt.c_str());
+                    if (self->alarm_date_label_) lv_label_set_text(self->alarm_date_label_, dt.c_str());
+                    if (self->radio_date_label_) lv_label_set_text(self->radio_date_label_, dt.c_str());
                 }
 
                 // 待机页顶栏日期（UI 01: "2025.12.11"）。
@@ -513,6 +515,9 @@ void CustomLcdDisplay::DataUpdateTask(void *arg) {
                         if (self->alarm_battery_icon_img_) {
                             lv_image_set_src(self->alarm_battery_icon_img_, icon_src);
                         }
+                        if (self->radio_battery_icon_img_) {
+                            lv_image_set_src(self->radio_battery_icon_img_, icon_src);
+                        }
                         self->shown_battery_icon_ = icon_mode;
                     }
 
@@ -522,6 +527,7 @@ void CustomLcdDisplay::DataUpdateTask(void *arg) {
                         if (self->battery_pct_label_) lv_label_set_text(self->battery_pct_label_, bat_buf);
                         if (self->music_battery_pct_label_) lv_label_set_text(self->music_battery_pct_label_, bat_buf);
                         if (self->alarm_battery_pct_label_) lv_label_set_text(self->alarm_battery_pct_label_, bat_buf);
+                        if (self->radio_battery_pct_label_) lv_label_set_text(self->radio_battery_pct_label_, bat_buf);
                         self->shown_battery_level_ = cached_battery_level;
                     }
 
@@ -559,6 +565,9 @@ void CustomLcdDisplay::DataUpdateTask(void *arg) {
                     }
                     if (self->alarm_wifi_icon_img_) {
                         lv_image_set_src(self->alarm_wifi_icon_img_, wifi_src);
+                    }
+                    if (self->radio_wifi_icon_img_) {
+                        lv_image_set_src(self->radio_wifi_icon_img_, wifi_src);
                     }
                     self->shown_wifi_state_ = static_cast<int>(ds);
                 }
@@ -684,7 +693,7 @@ void CustomLcdDisplay::DataUpdateTask(void *arg) {
             //       - 番茄钟没在跑（番茄钟页面优先）
             if (self->auto_chat_page_ && ds == kDeviceStateIdle &&
                 self->display_mode_ == MODE_MUSIC && !app.IsMusicPlaying() &&
-                !AlarmManager::getInstance().isRinging()) {
+                !AlarmManager::getInstance().isRinging() && !app.IsRadioPlaying()) {
                 self->display_mode_ = MODE_WEATHER;
                 self->ApplyDisplayMode();
                 self->auto_chat_page_ = false;
@@ -721,6 +730,19 @@ void CustomLcdDisplay::DataUpdateTask(void *arg) {
             if (self->display_mode_ == MODE_ALARM && !self->showing_system_info_) {
                 DisplayLockGuard alarm_lock(self);
                 self->UpdateAlarmPageInternal();
+            }
+
+            // 电台页：播放中每秒刷新"已听时长"；停止且设备空闲则回待机大时钟
+            if (self->display_mode_ == MODE_RADIO && !self->showing_system_info_) {
+                DisplayLockGuard radio_lock(self);
+                self->UpdateRadioPageInternal();
+                if (self->radio_page_engaged_ && ds == kDeviceStateIdle &&
+                    !app.IsRadioPlaying() && !app.IsMusicPlaying()) {
+                    self->radio_page_engaged_ = false;
+                    self->display_mode_ = MODE_WEATHER;
+                    self->ApplyDisplayMode();
+                    ESP_LOGI(TAG, "电台已停止，返回待机大时钟页");
+                }
             }
         }
 
