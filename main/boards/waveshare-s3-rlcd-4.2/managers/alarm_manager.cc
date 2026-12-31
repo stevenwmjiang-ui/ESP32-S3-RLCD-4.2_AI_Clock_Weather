@@ -296,15 +296,18 @@ int AlarmManager::tickMinute(const struct tm& now) {
     return -1;
 }
 
-void AlarmManager::startRinging(int idx) {
+void AlarmManager::startRinging(int idx, int total_ms, int interval_ms, int kind) {
     if (idx >= 0 && idx < count_) {
         ringing_copy_ = items_[idx];
     }
     ringing_ = true;
     ringing_idx_ = idx;
+    ring_kind_ = static_cast<uint8_t>(kind);
+    ring_total_ms_ = total_ms > 0 ? total_ms : kRingSeconds * 1000;
+    ring_interval_ms_ = interval_ms > 0 ? interval_ms : kRingIntervalMs;
     ring_start_ms_ = NowMs();
     // 把上次响铃时间设成已过期，ringTick 第一拍就会响
-    ring_last_beep_ms_ = ring_start_ms_ - static_cast<uint32_t>(kRingIntervalMs);
+    ring_last_beep_ms_ = ring_start_ms_ - static_cast<uint32_t>(ring_interval_ms_);
 }
 
 void AlarmManager::dismiss() {
@@ -313,21 +316,23 @@ void AlarmManager::dismiss() {
     }
     ringing_ = false;
     ringing_idx_ = -1;
+    ring_kind_ = kRingAlarm;
     memset(&ringing_copy_, 0, sizeof(ringing_copy_));
-    ESP_LOGI(TAG, "闹钟已被用户关闭");
+    ESP_LOGI(TAG, "响铃已被用户关闭");
 }
 
 bool AlarmManager::ringTick(uint32_t now_ms) {
     if (!ringing_) {
         return false;
     }
-    if (now_ms - ring_start_ms_ >= static_cast<uint32_t>(kRingSeconds) * 1000u) {
-        ESP_LOGW(TAG, "闹钟响铃 %d 秒无人处理，自动停止", kRingSeconds);
+    if (now_ms - ring_start_ms_ >= static_cast<uint32_t>(ring_total_ms_)) {
+        ESP_LOGW(TAG, "响铃 %d 秒无人处理，自动停止", ring_total_ms_ / 1000);
         ringing_ = false;
         ringing_idx_ = -1;
+        ring_kind_ = kRingAlarm;
         return false;
     }
-    if (now_ms - ring_last_beep_ms_ >= static_cast<uint32_t>(kRingIntervalMs)) {
+    if (now_ms - ring_last_beep_ms_ >= static_cast<uint32_t>(ring_interval_ms_)) {
         ring_last_beep_ms_ = now_ms;
         return true;
     }

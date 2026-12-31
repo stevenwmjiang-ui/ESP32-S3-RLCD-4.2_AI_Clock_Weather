@@ -27,8 +27,12 @@ public:
     };
 
     static constexpr int kMaxAlarms = 8;
-    static constexpr int kRingSeconds = 60;       // 最长响铃时长
-    static constexpr int kRingIntervalMs = 3000;  // 提示音重播间隔
+    static constexpr int kRingSeconds = 60;       // 闹钟最长响铃
+    static constexpr int kRingIntervalMs = 3000;  // 闹钟提示音间隔
+    static constexpr int kCountdownRingMs = 5000; // 倒计时结束响铃 5 秒
+    static constexpr int kCountdownBeepMs = 800;  // 倒计时响铃间隔
+
+    enum RingKind : uint8_t { kRingAlarm = 1, kRingCountdown = 2 };
 
     static AlarmManager& getInstance();
 
@@ -63,7 +67,9 @@ public:
     // ── 响铃状态 ──
     bool isRinging() const { return ringing_; }
     int ringingIndex() const { return ringing_idx_; }
-    void startRinging(int idx);
+    int ringKind() const { return ring_kind_; }
+    // total_ms：本次响铃总时长；interval_ms：两声之间的间隔；kind：闹钟 / 倒计时
+    void startRinging(int idx, int total_ms, int interval_ms, int kind);
     void dismiss();
     // 每秒调用：到点重播提示音、超时自动停。返回 true 表示这一拍需要播一声。
     bool ringTick(uint32_t now_ms);
@@ -102,6 +108,9 @@ private:
     int ringing_idx_ = -1;
     uint32_t ring_start_ms_ = 0;
     uint32_t ring_last_beep_ms_ = 0;
+    int ring_total_ms_ = 60000;
+    int ring_interval_ms_ = 3000;
+    uint8_t ring_kind_ = kRingAlarm;
 
     time_t countdown_end_ = 0;
     int countdown_total_ = 0;

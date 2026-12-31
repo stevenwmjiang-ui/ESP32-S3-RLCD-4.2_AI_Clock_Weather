@@ -952,13 +952,15 @@ void CustomLcdDisplay::UpdateAlarmPageInternal() {
 
     if (mode == 2) {
         // ── 响铃中 ──
-        const std::string text = mgr.ringingText();
+        const bool from_countdown = (mgr.ringKind() == AlarmManager::kRingCountdown);
+        const std::string text = from_countdown ? "时间到" : mgr.ringingText();
         if (alarm_big_label_ && shown_alarm_big_ != text) {
             lv_label_set_text(alarm_big_label_, text.c_str());
             shown_alarm_big_ = text;
         }
-        char info[64];
-        snprintf(info, sizeof(info), "按 BOOT 或说「停止」关闭 · 剩余 %d 秒",
+        char info[128];
+        snprintf(info, sizeof(info), "%s · 按 BOOT 或说「停止」关闭 · 剩余 %d 秒",
+                 from_countdown ? "倒计时结束" : "闹钟",
                  mgr.ringSecondsLeft(now_ms));
         if (alarm_info_label_ && shown_alarm_info_ != info) {
             lv_label_set_text(alarm_info_label_, info);

@@ -40,7 +40,95 @@ LV_IMAGE_DECLARE(ui_img_battery_medium);
 LV_IMAGE_DECLARE(ui_img_battery_low);
 LV_IMAGE_DECLARE(ui_img_battery_charging);
 
+#include <atomic>
+#include <cmath>
+#include <memory>
+#include <vector>
+#include "audio_codec.h"
+
+// ===== 合成铃音（决策 3：模仿老式电话铃"叮、叮"，清脆）=====
+//
+// 为什么不用 ogg 资源：本项目 common 目录下的 popup/vibration/success 都是
+// **Ogg-Opus** 容器，AudioService::PlaySound() 按 OggS 分页解出 Opus 包；
+// 而开发机上没有 ffmpeg / oggenc / sox，无法现场生成新的 ogg。
+// 所以这里直接用 codec->OutputData() 合成波形 —— 零新增资源、不受分区余量限制，
+// 而且音色完全可控。
+//
+// 音色设计：基频 1046.5Hz(C6) + 1.5 倍分音(1570Hz)，3ms 起音后指数衰减，
+// 衰减系数越大越"脆"；一次响两声（间隔 130ms）就是"叮-叮"。
 static const char *TAG = "DataUpdate";
+
+namespace {
+
+struct BellConfig {
+    int dings;
+    int on_ms;
+    int gap_ms;
+    float base_freq;
+};
+
+// 同一时刻只允许一路铃声，避免叠音爆音
+std::atomic<bool> g_bell_busy{false};
+
+void BellTaskBody(void* arg) {
+    std::unique_ptr<BellConfig> cfg(static_cast<BellConfig*>(arg));
+    auto codec = Board::GetInstance().GetAudioCodec();
+    if (codec == nullptr) {
+        g_bell_busy.store(false);
+        vTaskDelete(nullptr);
+        return;
+    }
+    int sr = codec->output_sample_rate();
+    int ch = codec->output_channels();
+    if (sr <= 0) sr = 24000;
+    if (ch <= 0) ch = 1;
+    if (!codec->output_enabled()) {
+        codec->EnableOutput(true);
+    }
+
+    for (int d = 0; d < cfg->dings; ++d) {
+        const int samples = static_cast<int>((static_cast<int64_t>(sr) * cfg->on_ms) / 1000);
+        if (samples <= 0) break;
+        std::vector<int16_t> buf(static_cast<size_t>(samples) * ch, 0);
+        const float f1 = cfg->base_freq;
+        const float f2 = cfg->base_freq * 1.5f;
+        for (int i = 0; i < samples; ++i) {
+            const float t = static_cast<float>(i) / static_cast<float>(sr);
+            // 起音 3ms 防爆音，之后快速衰减 -> 清脆
+            float env = (t < 0.003f) ? (t / 0.003f) : expf(-7.0f * (t - 0.003f));
+            float v = 0.62f * sinf(2.0f * static_cast<float>(M_PI) * f1 * t)
+                    + 0.38f * sinf(2.0f * static_cast<float>(M_PI) * f2 * t);
+            int32_t s = static_cast<int32_t>(v * env * 19000.0f);
+            if (s > 32000) s = 32000;
+            if (s < -32000) s = -32000;
+            for (int c = 0; c < ch; ++c) {
+                buf[static_cast<size_t>(i) * ch + c] = static_cast<int16_t>(s);
+            }
+        }
+        codec->OutputData(buf);
+        if (d + 1 < cfg->dings) {
+            vTaskDelay(pdMS_TO_TICKS(cfg->gap_ms));
+        }
+    }
+    g_bell_busy.store(false);
+    vTaskDelete(nullptr);
+}
+
+// 异步播放：另起短任务，避免阻塞 DataUpdateTask 的界面刷新
+void PlayBell(int dings, int on_ms, int gap_ms, float base_freq) {
+    bool expected = false;
+    if (!g_bell_busy.compare_exchange_strong(expected, true)) {
+        return;   // 上一声还在放，直接丢弃这次，避免排队堆积
+    }
+    auto* cfg = new BellConfig{dings, on_ms, gap_ms, base_freq};
+    if (xTaskCreate(BellTaskBody, "bell", 3072, cfg, 3, nullptr) != pdPASS) {
+        delete cfg;
+        g_bell_busy.store(false);
+        ESP_LOGW(TAG, "铃声任务创建失败");
+    }
+}
+
+}  // namespace
 
 void CustomLcdDisplay::StartDataUpdateTask() {
     // 暂时停用板载和风天气 API 配置，改为由 MCP 工具写入天气缓存
@@ -303,7 +391,9 @@ void CustomLcdDisplay::DataUpdateTask(void *arg) {
         if (fired_alarm >= 0 || countdown_done) {
             DisplayLockGuard alert_lock(self);
             if (fired_alarm >= 0) {
-                alarms.startRinging(fired_alarm);
+                // 决策 4：最长 60 秒、每 3 秒一组"叮-叮"
+                alarms.startRinging(fired_alarm, AlarmManager::kRingSeconds * 1000,
+                                    AlarmManager::kRingIntervalMs, AlarmManager::kRingAlarm);
                 const std::string what = alarms.ringingText();
                 char alert_buf[112];
                 snprintf(alert_buf, sizeof(alert_buf), "闹钟 %s · 按 BOOT 或说「停止」关闭",
@@ -315,8 +405,13 @@ void CustomLcdDisplay::DataUpdateTask(void *arg) {
                 self->NotifyUserActivity();
                 self->ApplyDisplayMode();
                 self->UpdateAlarmPageInternal();
-                app.Alert("闹钟", alert_buf, "happy", Lang::Sounds::OGG_POPUP);
+                // 决策 3：用合成铃音，Alert 不再带 popup.ogg，避免两种声音叠加
+                app.Alert("闹钟", alert_buf, "happy", "");
+                PlayBell(2, 170, 130, 1046.5f);
             } else {
+                // 决策 2：倒计时结束响铃 5 秒（每 800ms 一声）
+                alarms.startRinging(-1, AlarmManager::kCountdownRingMs,
+                                    AlarmManager::kCountdownBeepMs, AlarmManager::kRingCountdown);
                 char alert_buf[112];
                 if (!countdown_label_snapshot.empty()) {
                     snprintf(alert_buf, sizeof(alert_buf), "倒计时结束：%s",
@@ -324,13 +419,14 @@ void CustomLcdDisplay::DataUpdateTask(void *arg) {
                 } else {
                     snprintf(alert_buf, sizeof(alert_buf), "倒计时结束");
                 }
-                ESP_LOGI(TAG, "⏳ 倒计时结束，切到闹钟页");
+                ESP_LOGI(TAG, "⏳ 倒计时结束，响铃 5 秒并切到闹钟页");
                 self->display_mode_ = MODE_ALARM;
                 self->auto_chat_page_ = false;
                 self->NotifyUserActivity();
                 self->ApplyDisplayMode();
                 self->UpdateAlarmPageInternal();
-                app.Alert("倒计时", alert_buf, "happy", Lang::Sounds::OGG_SUCCESS);
+                app.Alert("倒计时", alert_buf, "happy", "");
+                PlayBell(2, 170, 130, 1046.5f);
             }
         }
 
@@ -499,7 +595,17 @@ void CustomLcdDisplay::DataUpdateTask(void *arg) {
                     lv_label_set_text(self->music_emotion_label_, emotion_text);
                 }
                 // 闹钟响铃期间不覆盖页面文案（响铃视图由 UpdateAlarmPageInternal 独占）
-                const bool alarm_ringing = AlarmManager::getInstance().isRinging();
+                bool alarm_ringing = AlarmManager::getInstance().isRinging();
+
+                // 问题 1 修正：响铃期间用户一唤醒就立刻静音。
+                // 小智没有"常听命令词"，必须靠唤醒词进入会话，所以直接说「停止」是不会被识别的；
+                // 与其要求用户"唤醒 + 停止"两步，不如让"唤醒"这个动作本身就把铃声关掉。
+                if (alarm_ringing && in_audio_session) {
+                    AlarmManager::getInstance().dismiss();
+                    alarm_ringing = false;
+                    ESP_LOGI(TAG, "🔕 检测到用户唤醒，自动停止响铃");
+                    self->UpdateAlarmPageInternal();
+                }
 
                 // 非说话/配网/激活状态时更新右侧文字（这些状态由 Alert/SetChatMessage 管理详细信息）
                 if (ds != kDeviceStateSpeaking && ds != kDeviceStateWifiConfiguring &&
@@ -603,11 +709,11 @@ void CustomLcdDisplay::DataUpdateTask(void *arg) {
             auto& mgr = AlarmManager::getInstance();
             const uint32_t tick_ms = xTaskGetTickCount() * portTICK_PERIOD_MS;
 
-            // ringTick 内部负责：每 3 秒重播一次提示音、超过 60 秒自动停
+            // ringTick 内部负责：按各自间隔重播、超时自动停
             if (mgr.ringTick(tick_ms)) {
-                // 决策 4：循环播放 popup.ogg（零新增资源）
-                app.PlaySound(Lang::Sounds::OGG_POPUP);
-                ESP_LOGI(TAG, "🔔 闹钟响铃中…（剩余 %d 秒）", mgr.ringSecondsLeft(tick_ms));
+                // 决策 3：合成"叮-叮"电话铃（每组两声，声间隔 130ms）
+                PlayBell(2, 170, 130, 1046.5f);
+                ESP_LOGI(TAG, "🔔 响铃中…（剩余 %d 秒）", mgr.ringSecondsLeft(tick_ms));
             }
 
             // 闹钟页可见时每秒重绘一次功能区（内部有变化检测，值没变不会刷屏）。
