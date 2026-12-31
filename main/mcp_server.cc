@@ -44,17 +44,14 @@ void McpServer::AddCommonTools() {
     // Custom tools must be added in the board's InitializeTools function.
 
     AddTool("self.get_device_status",
-        "Provides the real-time information of the device, including the current status of the audio speaker, screen, battery, network, etc.\n"
-        "Use this tool for: \n"
-        "1. Answering questions about current condition (e.g. what is the current volume of the audio speaker?)\n"
-        "2. As the first step to control the device (e.g. turn up / down the volume of the audio speaker, etc.)",
+            "Get device status: battery, network, volume, screen. 设备状态/电量.",
         PropertyList(),
         [&board](const PropertyList& properties) -> ReturnValue {
             return board.GetDeviceStatusJson();
         });
 
     AddTool("self.audio_speaker.set_volume", 
-        "Set the volume of the audio speaker. If the current volume is unknown, you must call `self.get_device_status` tool first and then call this tool.",
+        "Set speaker volume 0-100. 音量调大/调小/设成50。若未知先查 self.get_device_status",
         PropertyList({
             Property("volume", kPropertyTypeInteger, 0, 100)
         }), 
@@ -65,13 +62,9 @@ void McpServer::AddCommonTools() {
         });
 
     AddTool("self.music.play_url",
-        "Play ONE track on the device from a direct MP3 URL that YOU provide. "
-        "IMPORTANT: the device has NO music search of its own — you must find a reachable direct URL "
-        "(https, no login, no Referer/anti-leech check, MP3 format) yourself first. "
-        "Prefer self.music.playlist when you have more than one candidate, so the user can skip tracks. "
-        "Can be interrupted by self.music.stop; if Pomodoro white noise is playing it is stopped automatically "
-        "because only one external audio source can own the speaker. "
-        "Pass lyric_url so the device can fetch lyrics automatically; fallback to lyric text if provided.",
+            "Play ONE online MP3 direct URL. The device cannot search: you must supply a reachable "
+            "https MP3 link (no login, no anti-leech). Prefer self.music.playlist if you have several.\\n"
+            "url, title, artist, lyric, lyric_url.",
         PropertyList({
             Property("url", kPropertyTypeString),
             Property("title", kPropertyTypeString, std::string("未知歌曲")),
@@ -104,9 +97,7 @@ void McpServer::AddCommonTools() {
         });
 
     AddTool("self.music.stop",
-        "Stop the music currently playing on the device and release the audio output. "
-        "Use when the user says '停止播放', '别放了', '关掉音乐', 'stop the music'. "
-        "This does not affect the Pomodoro white noise.",
+            "Stop music and clear the queue. 停止播放/别放了/关掉音乐.",
         PropertyList(),
         [](const PropertyList&) -> ReturnValue {
             auto& app = Application::GetInstance();
@@ -154,9 +145,7 @@ void McpServer::AddCommonTools() {
 #endif
 
     AddTool("self.music.next",
-        "Skip to the next track in the current playback queue. "
-        "Use when the user says '下一首', '切歌', '换一首', 'next song'. "
-        "Returns false when there is no queue or the queue is exhausted.",
+            "Next track in the queue. 下一首/切歌.",
         PropertyList(),
         [](const PropertyList&) -> ReturnValue {
             auto& app = Application::GetInstance();
@@ -167,8 +156,7 @@ void McpServer::AddCommonTools() {
         });
 
     AddTool("self.music.prev",
-        "Go back to the previous track in the current playback queue. "
-        "Use when the user says '上一首', '退回上一首', 'previous song'.",
+            "Previous track in the queue. 上一首.",
         PropertyList(),
         [](const PropertyList&) -> ReturnValue {
             auto& app = Application::GetInstance();
@@ -179,16 +167,9 @@ void McpServer::AddCommonTools() {
         });
 
     AddTool("self.music.playlist",
-        "THE MAIN WAY TO PLAY MUSIC ON THIS DEVICE: you search, then hand the device a list of direct MP3 URLs. "
-        "The device cannot search music by itself, so use this tool as soon as you have 2 or more candidates — "
-        "the device plays them in order and self.music.next / self.music.prev work on this queue.\n"
-        "Args:\n"
-        "  `tracks`: a JSON array string with up to 8 items, e.g. "
-        "[{\"url\":\"https://host/a.mp3\",\"title\":\"晴天\",\"artist\":\"周杰伦\"},"
-        "{\"url\":\"https://host/b.mp3\",\"title\":\"稻香\",\"artist\":\"周杰伦\"}]\n"
-        "  `start_index`: which item to play first (0-based, default 0).\n"
-        "Every url must be a reachable https direct link (MP3, no login, no Referer check). "
-        "If you have no playable url, say so to the user instead of inventing one.",
+            "Queue several tracks (main music path): you search, device plays in order.\\n"
+            "tracks: JSON array up to 8 items [{url,title,artist}]; start_index default 0.\\n"
+            "Every url must be a reachable https MP3 direct link. Never invent URLs - say so if you have none.",
         PropertyList({
             Property("tracks", kPropertyTypeString),
             Property("start_index", kPropertyTypeInteger, 0, 0, 7)
@@ -238,8 +219,7 @@ void McpServer::AddCommonTools() {
         });
 
     AddTool("self.music.status",
-        "Query what music is playing right now: title, position in the queue, elapsed and total time. "
-        "Use when the user asks '这是什么歌', '播放到哪了', '还剩多久', '现在放的是哪首'.",
+            "What is playing: title, queue position, elapsed/total. 这是什么歌/还剩多久.",
         PropertyList(),
         [](const PropertyList&) -> ReturnValue {
             return Application::GetInstance().GetMusicStatusText();

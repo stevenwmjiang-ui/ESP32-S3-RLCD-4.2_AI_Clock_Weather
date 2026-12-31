@@ -225,11 +225,108 @@ private:
 
     void InitializeTools() {
         auto& mcp_server = McpServer::GetInstance();
-        
+
+        // ===== TF 卡本地音乐（P1）=====
+        // 播放/队列/切歌/停止/状态全部复用 self.music.* 那一套：
+        // SdMusicLibrary 给出 /sdcard/... 路径，播放任务识别为本地文件源，
+        // 因此 next / prev / stop / status 对卡里的歌同样生效。
+
+        mcp_server.AddTool("self.sd_music.list",
+            "List TF-card songs: count + first names. 卡里有什么歌/本地歌单.",
+            PropertyList(),
+            [](const PropertyList&) -> ReturnValue {
+                auto& lib = SdMusicLibrary::getInstance();
+                std::string status = lib.statusText();
+                if (lib.count() == 0) {
+                    return status;
+                }
+                std::string out = status + "。曲目：";
+                const int total = lib.count();
+                const int shown_max = (total < 10) ? total : 10;
+                for (int i = 0; i < shown_max; ++i) {
+                    const SdTrack& t = lib.at(i);
+                    if (i > 0) {
+                        out += "；";
+                    }
+                    out += (t.artist[0] != '\0') ? (std::string(t.artist) + " - " + t.title)
+                                                 : std::string(t.title);
+                }
+                if (lib.count() > shown_max) {
+                    out += " …";
+                }
+                return out;
+            });
+
+        mcp_server.AddTool("self.sd_music.play",
+            "Play MP3 from the TF card. 播放卡里的歌/放本地音乐/放点音乐.\\n"
+            "keyword: artist or song title (empty = whole card); limit 1-20 (default 10).",
+            PropertyList({
+                Property("keyword", kPropertyTypeString, std::string("")),
+                Property("limit", kPropertyTypeInteger, 10, 1, 20)
+            }),
+            [](const PropertyList& properties) -> ReturnValue {
+                auto keyword = properties["keyword"].value<std::string>();
+                int limit = properties["limit"].value<int>();
+
+                auto& lib = SdMusicLibrary::getInstance();
+                std::string err;
+                // 开机后才插卡 / 之前没扫过 -> 这里现场挂载并扫描
+                if (lib.count() == 0 && !lib.rescan(err)) {
+                    return err;
+                }
+
+                std::vector<uint16_t> hits;
+                lib.search(keyword, limit, hits);
+                if (hits.empty()) {
+                    char msg[192];
+                    snprintf(msg, sizeof(msg), "TF 卡里没有匹配「%s」的曲目（卡上一共 %d 首）",
+                             keyword.c_str(), lib.count());
+                    return std::string(msg);
+                }
+
+                std::vector<Application::MusicTrack> tracks;
+                for (uint16_t idx : hits) {
+                    const SdTrack& t = lib.at(idx);
+                    Application::MusicTrack mt;
+                    mt.url = t.path;   // 以 '/' 开头 → 播放任务走本地文件源
+                    mt.title = t.title;
+                    mt.artist = t.artist;
+                    // 同名 .lrc 自动配对（UTF-8 才会被使用，GBK 会被跳过并打日志）
+                    mt.lyric_url = SdMusicLibrary::LrcPathFor(t.path);
+                    tracks.push_back(std::move(mt));
+                }
+                if (!Application::GetInstance().PlayMusicPlaylist(tracks, 0)) {
+                    return std::string("本地播放启动失败：音频输出可能被占用");
+                }
+
+                const auto& first = tracks[0];
+                std::string label = first.artist.empty()
+                    ? first.title : (first.artist + " - " + first.title);
+                char msg[224];
+                snprintf(msg, sizeof(msg), "正在播放 TF 卡：%s（已排入 %d 首，"
+                         "可用 self.music.next 切歌、self.music.stop 停止）",
+                         label.c_str(), static_cast<int>(tracks.size()));
+                ESP_LOGI(TAG, "SD 卡播放: %s", label.c_str());
+                return std::string(msg);
+            });
+
+        mcp_server.AddTool("self.sd_music.rescan",
+            "Re-mount and re-scan the TF card. 换卡了/刚拷了歌/重新扫描TF卡.",
+            PropertyList(),
+            [](const PropertyList&) -> ReturnValue {
+                auto& lib = SdMusicLibrary::getInstance();
+                std::string err;
+                if (!lib.rescan(err)) {
+                    return err;
+                }
+                char msg[128];
+                snprintf(msg, sizeof(msg), "已重新扫描 TF 卡，共 %d 首，目录 %s",
+                         lib.count(), lib.scannedDir().c_str());
+                return std::string(msg);
+            });        
         // ===== 系统信息工具 =====
         mcp_server.AddTool("self.system.info",
-            "Get device system information (CPU, memory, battery, WiFi status).\n"
-            "Use when user asks: '系统信息', 'CPU频率', '内存使用情况', '电量多少', 'system status', 'how much RAM'",
+            "Get CPU/uptime/memory/battery/WiFi. 系统信息/电量多少/内存使用.",
             PropertyList(),
             [this](const PropertyList&) -> ReturnValue {
                 // 收集系统信息
@@ -280,13 +377,8 @@ private:
 
         // ===== 天气写入工具（由 AI 侧 MCP 查询后回写到设备）=====
         mcp_server.AddTool("self.weather.update",
-            "Write weather data to the device screen cache.\n"
-            "Use this after AI gets weather from an external MCP/weather source.\n"
-            "Args:\n"
-            "  `city`: City name (e.g. '苏州')\n"
-            "  `text`: Weather text (e.g. '晴', '多云', '小雨')\n"
-            "  `temp`: Temperature string without unit (e.g. '5', '-2', '26')\n"
-            "  `update_time`: Optional time text (e.g. '2026-02-11 23:45')",
+            "Write weather onto the device screen after you look it up.\\n"
+            "city, text (e.g. 晴), temp without unit, update_time optional.",
             PropertyList({
                 Property("city", kPropertyTypeString),
                 Property("text", kPropertyTypeString),
@@ -310,16 +402,9 @@ private:
 
         // ===== 天气城市切换（写入 NVS，重启仍生效）=====
         mcp_server.AddTool("self.weather.location",
-            "Change the city used for the on-device weather display. Coordinates are persisted to NVS and survive reboot.\n"
-            "Use when user says: '把天气城市改成北京', '天气定位换成上海', 'change weather city to Guangzhou'.\n"
-            "Args:\n"
-            "  `city`: display name, e.g. '深圳'\n"
-            "  `latitude`: decimal degrees as text, e.g. '22.5431'\n"
-            "  `longitude`: decimal degrees as text, e.g. '114.0579'\n"
-            "You MUST supply real coordinates for that city. Examples:\n"
-            "  Shenzhen 22.5431/114.0579, Beijing 39.9042/116.4074,\n"
-            "  Shanghai 31.2304/121.4737, Guangzhou 23.1291/113.2644,\n"
-            "  Hangzhou 30.2741/120.1551, Chengdu 30.5728/104.0668",
+            "Change weather city, saved to NVS. 天气城市改成北京/换城市.\\n"
+            "city, latitude, longitude as text. You MUST give real coords: "
+            "Beijing 39.9042/116.4074, Shanghai 31.2304/121.4737, Shenzhen 22.5431/114.0579.",
             PropertyList({
                 Property("city", kPropertyTypeString),
                 Property("latitude", kPropertyTypeString),
@@ -354,11 +439,8 @@ private:
         // ===== 屏幕切换工具（语音可调用）=====
         mcp_server.AddTool(
             "self.disp.switch",
-            "Switch display page between standby clock, conversation, alarm/countdown, and radio.\n"
-            "Use when user says: '切到音乐页', '打开天气页', '切换屏幕', '打开闹钟页面', '看看倒计时', "
-            "'打开电台页面', 'switch screen'.\n"
-            "Args:\n"
-            "  `mode`: 'toggle' | 'music' | 'weather' | 'alarm' | 'radio' (default: 'toggle')",
+            "Switch page. 打开闹钟页面/电台页面/天气页/切换屏幕.\\n"
+            "mode: toggle|music|weather|alarm|radio (default toggle).",
             PropertyList({
                 Property("mode", kPropertyTypeString, std::string("toggle"))
             }),
@@ -401,15 +483,9 @@ private:
 
         // ===== 闹钟工具（取代原番茄钟）=====
         mcp_server.AddTool("self.alarm.add",
-            "Create an alarm on the device. It rings at the given time and shows on the alarm page.\n"
-            "Use when user says: '7点叫我起床', '每天7点半提醒我', '每周一三五晚上9点提醒我跑步', "
-            "'set an alarm for 7am'.\n"
-            "Args:\n"
-            "  `time`: strict HH:MM in 24-hour format, e.g. '07:30', '21:00'.\n"
-            "  `label`: short text shown on screen, e.g. '起床', '跑步'.\n"
-            "  `repeat`: 'once' (default) | 'daily' | 'weekly'.\n"
-            "  `weekdays`: only for repeat='weekly', comma separated 1-7 where 1=Monday, e.g. '1,3,5'.\n"
-            "You MUST convert relative expressions to HH:MM first: '5分钟后' -> '21:18', '晚上8点' -> '20:00'.",
+            "Create an alarm. 7点叫我起床/每天提醒我/每周一三五提醒.\\n"
+            "time: HH:MM 24h; label: short text; repeat: once|daily|weekly; "
+            "weekdays: 1-7 comma list (1=Mon) when weekly. Convert relative time to HH:MM yourself.",
             PropertyList({
                 Property("time", kPropertyTypeString),
                 Property("label", kPropertyTypeString, std::string("")),
@@ -435,16 +511,14 @@ private:
             });
 
         mcp_server.AddTool("self.alarm.list",
-            "List all alarms on the device with their index, time, repeat rule and label.\n"
-            "Use when user asks: '我有哪些闹钟', '看看闹钟', 'list my alarms'.",
+            "List alarms with index. 我有哪些闹钟/看看闹钟.",
             PropertyList(),
             [](const PropertyList&) -> ReturnValue {
                 return AlarmManager::getInstance().listText();
             });
 
         mcp_server.AddTool("self.alarm.delete",
-            "Delete one alarm by its 1-based index (see self.alarm.list).\n"
-            "Use when user says: '删掉第2个闹钟', '取消起床闹钟'.",
+            "Delete alarm by 1-based index. 删掉第N个闹钟.",
             PropertyList({
                 Property("index", kPropertyTypeInteger, 1, 1, 8)
             }),
@@ -460,8 +534,7 @@ private:
             });
 
         mcp_server.AddTool("self.alarm.toggle",
-            "Enable or disable one alarm by its 1-based index without deleting it.\n"
-            "Use when user says: '把第1个闹钟关掉', '重新打开闹钟'.",
+            "Enable/disable alarm by index without deleting. 把第N个闹钟关掉/打开.",
             PropertyList({
                 Property("index", kPropertyTypeInteger, 1, 1, 8),
                 Property("on", kPropertyTypeBoolean)
@@ -478,12 +551,7 @@ private:
 
         // ===== 倒计时工具（取代原番茄钟）=====
         mcp_server.AddTool("self.countdown.start",
-            "Start a plain countdown on the device (replaces the old Pomodoro).\n"
-            "It shows a big MM:SS on the alarm page with a progress bar and alerts when done.\n"
-            "Use when user says: '倒计时15分钟', '10分钟后提醒我', 'start a 5 minute timer'.\n"
-            "Args:\n"
-            "  `minutes`: 1-1440\n"
-            "  `label`: optional short text, e.g. '煮面'",
+            "Start a countdown. 倒计时15分钟/10分钟后提醒我. minutes 1-1440, label optional.",
             PropertyList({
                 Property("minutes", kPropertyTypeInteger, 1, 1, 1440),
                 Property("label", kPropertyTypeString, std::string(""))
@@ -507,8 +575,7 @@ private:
             });
 
         mcp_server.AddTool("self.countdown.stop",
-            "Cancel the running countdown.\n"
-            "Use when user says: '取消倒计时', '停止倒计时', 'cancel the timer'.",
+            "Cancel the running countdown. 取消倒计时/停止倒计时.",
             PropertyList(),
             [](const PropertyList&) -> ReturnValue {
                 auto& mgr = AlarmManager::getInstance();
@@ -520,12 +587,8 @@ private:
             });
 
         mcp_server.AddTool("self.radio.play",
-            "Play an internet radio station from the built-in list on the device.\\n"
-            "Use when user says: '播放电台', '听广播', '放央广新闻', '播放第3个电台'.\\n"
-            "Args:\\n"
-            "  `keyword`: station name or genre substring (e.g. '新闻', '古典', 'BBC'); empty = current.\\n"
-            "  `index`: 1-based channel number; 0 means unused (default 0).\\n"
-            "If keyword is given and index is 0, the built-in list is matched by name/genre.",
+            "Play a built-in internet radio station. 播放电台/听广播/放央广新闻.\\n"
+            "keyword: name or genre substring; index: 1-based (0 = use keyword or current).",
             PropertyList({
                 Property("keyword", kPropertyTypeString, std::string("")),
                 Property("index", kPropertyTypeInteger, 0, 0, 16)
@@ -571,8 +634,7 @@ private:
             });
 
         mcp_server.AddTool("self.radio.next",
-            "Switch to the next radio station in the built-in list.\\n"
-            "Use when user says: '下一台', '换个台', '换台'.",
+            "Next radio station. 下一台/换个台/换台.",
             PropertyList(),
             [this](const PropertyList&) -> ReturnValue {
                 std::string err;
@@ -587,8 +649,7 @@ private:
             });
 
         mcp_server.AddTool("self.radio.prev",
-            "Switch to the previous radio station in the built-in list.\\n"
-            "Use when user says: '上一台', '回到上一个台'.",
+            "Previous radio station. 上一台/回到上一个台.",
             PropertyList(),
             [this](const PropertyList&) -> ReturnValue {
                 std::string err;
@@ -603,8 +664,7 @@ private:
             });
 
         mcp_server.AddTool("self.radio.stop",
-            "Stop internet radio playback.\\n"
-            "Use when user says: '停止电台', '别放电台了', '关掉广播', 'stop radio'.",
+            "Stop radio playback. 停止电台/别放电台了/关掉广播.",
             PropertyList(),
             [](const PropertyList&) -> ReturnValue {
                 auto& app = Application::GetInstance();
@@ -616,16 +676,14 @@ private:
             });
 
         mcp_server.AddTool("self.radio.list",
-            "List the built-in radio stations with index and genre.\\n"
-            "Use when user asks: '有哪些电台', '电台列表', '能听什么广播'.",
+            "List built-in radio stations. 有哪些电台/能听什么广播.",
             PropertyList(),
             [](const PropertyList&) -> ReturnValue {
                 return Application::GetInstance().RadioListText();
             });
 
         mcp_server.AddTool("self.radio.status",
-            "Get what radio station is playing and how long.\\n"
-            "Use when user asks: '现在放的什么电台', '这是哪个台'.",
+            "Current radio station and elapsed time. 现在放的什么电台.",
             PropertyList(),
             [](const PropertyList&) -> ReturnValue {
                 return Application::GetInstance().RadioStatusText();
@@ -636,13 +694,8 @@ private:
 
         // 添加一条备忘
         mcp_server.AddTool("self.memo.add",
-            "Add a memo / todo item (text only, NO reminder). It is stored on the device and survives reboot.\n"
-            "Use when user says: '记住买牛奶', '待办写周报', '帮我记一下...'.\n"
-            "Args:\n"
-            "  `content`: Short memo text (max ~8 Chinese chars for best display on the small screen)\n"
-            "  `time`: DEPRECATED and ignored. Timed reminders are now handled by self.alarm.add "
-            "(supports once / daily / weekly). If the user asks to be reminded at a certain time, "
-            "call self.alarm.add instead — do not rely on this field.",
+            "Add a memo/todo (text only, NO reminder). 记住买牛奶/待办写周报.\\n"
+            "Timed reminders must use self.alarm.add; the time field here is deprecated.",
             PropertyList({
                 Property("content", kPropertyTypeString),
                 Property("time", kPropertyTypeString, std::string(""))
@@ -695,8 +748,7 @@ private:
 
         // 查看所有备忘
         mcp_server.AddTool("self.memo.list",
-            "List all memos / reminders / todos on the device.\n"
-            "Use when user asks: '我有什么待办', '看看备忘', 'what do I need to do'",
+            "List memos/todos. 我有什么待办/看看备忘.",
             PropertyList(),
             [](const PropertyList&) -> ReturnValue {
                 Settings settings("memo", false);
@@ -729,10 +781,7 @@ private:
 
         // 完成/删除某条备忘（按序号）
         mcp_server.AddTool("self.memo.done",
-            "Mark a memo as done and remove it from the list.\n"
-            "Use when user says: '第一条做完了', '删掉买牛奶那条', '完成了开会'\n"
-            "Args:\n"
-            "  `index`: 1-based index of the memo to remove. If unsure, call self.memo.list first.",
+            "Delete one memo by 1-based index. 第N条做完了.",
             PropertyList({
                 Property("index", kPropertyTypeInteger, 1, 10)
             }),
@@ -778,8 +827,7 @@ private:
 
         // 清空所有备忘
         mcp_server.AddTool("self.memo.clear",
-            "Clear ALL memos / reminders / todos.\n"
-            "Use when user says: '清空备忘', '全部删掉', 'clear all memos'",
+            "Clear all memos. 清空备忘/全部删掉.",
             PropertyList(),
             [this](const PropertyList&) -> ReturnValue {
                 {
@@ -791,110 +839,6 @@ private:
                 return std::string("所有备忘已清除");
             });
 
-        // ===== TF 卡本地音乐（P1）=====
-        // 播放/队列/切歌/停止/状态全部复用 self.music.* 那一套：
-        // SdMusicLibrary 给出 /sdcard/... 路径，播放任务识别为本地文件源，
-        // 因此 next / prev / stop / status 对卡里的歌同样生效。
-
-        mcp_server.AddTool("self.sd_music.list",
-            "List what is stored on the inserted TF (microSD) card: track count and the first track names. "
-            "Use when the user asks '卡里有什么歌', 'TF 卡里有多少首歌', '看看本地歌单'.",
-            PropertyList(),
-            [](const PropertyList&) -> ReturnValue {
-                auto& lib = SdMusicLibrary::getInstance();
-                std::string status = lib.statusText();
-                if (lib.count() == 0) {
-                    return status;
-                }
-                std::string out = status + "。曲目：";
-                const int total = lib.count();
-                const int shown_max = (total < 10) ? total : 10;
-                for (int i = 0; i < shown_max; ++i) {
-                    const SdTrack& t = lib.at(i);
-                    if (i > 0) {
-                        out += "；";
-                    }
-                    out += (t.artist[0] != '\0') ? (std::string(t.artist) + " - " + t.title)
-                                                 : std::string(t.title);
-                }
-                if (lib.count() > shown_max) {
-                    out += " …";
-                }
-                return out;
-            });
-
-        mcp_server.AddTool("self.sd_music.play",
-            "Play MP3 files stored on the TF (microSD) card. "
-            "Use when the user says '播放卡里的歌', '放本地音乐', '放点音乐'（卡已插入时优先这条，最稳）, "
-            "or names a song that exists on the card.\n"
-            "Args:\n"
-            "  `keyword`: artist / title / file-name substring; empty means queue the whole card.\n"
-            "  `limit`: max tracks to queue, 1-20 (default 10).",
-            PropertyList({
-                Property("keyword", kPropertyTypeString, std::string("")),
-                Property("limit", kPropertyTypeInteger, 10, 1, 20)
-            }),
-            [](const PropertyList& properties) -> ReturnValue {
-                auto keyword = properties["keyword"].value<std::string>();
-                int limit = properties["limit"].value<int>();
-
-                auto& lib = SdMusicLibrary::getInstance();
-                std::string err;
-                // 开机后才插卡 / 之前没扫过 -> 这里现场挂载并扫描
-                if (lib.count() == 0 && !lib.rescan(err)) {
-                    return err;
-                }
-
-                std::vector<uint16_t> hits;
-                lib.search(keyword, limit, hits);
-                if (hits.empty()) {
-                    char msg[192];
-                    snprintf(msg, sizeof(msg), "TF 卡里没有匹配「%s」的曲目（卡上一共 %d 首）",
-                             keyword.c_str(), lib.count());
-                    return std::string(msg);
-                }
-
-                std::vector<Application::MusicTrack> tracks;
-                for (uint16_t idx : hits) {
-                    const SdTrack& t = lib.at(idx);
-                    Application::MusicTrack mt;
-                    mt.url = t.path;   // 以 '/' 开头 → 播放任务走本地文件源
-                    mt.title = t.title;
-                    mt.artist = t.artist;
-                    // 同名 .lrc 自动配对（UTF-8 才会被使用，GBK 会被跳过并打日志）
-                    mt.lyric_url = SdMusicLibrary::LrcPathFor(t.path);
-                    tracks.push_back(std::move(mt));
-                }
-                if (!Application::GetInstance().PlayMusicPlaylist(tracks, 0)) {
-                    return std::string("本地播放启动失败：音频输出可能被占用");
-                }
-
-                const auto& first = tracks[0];
-                std::string label = first.artist.empty()
-                    ? first.title : (first.artist + " - " + first.title);
-                char msg[224];
-                snprintf(msg, sizeof(msg), "正在播放 TF 卡：%s（已排入 %d 首，"
-                         "可用 self.music.next 切歌、self.music.stop 停止）",
-                         label.c_str(), static_cast<int>(tracks.size()));
-                ESP_LOGI(TAG, "SD 卡播放: %s", label.c_str());
-                return std::string(msg);
-            });
-
-        mcp_server.AddTool("self.sd_music.rescan",
-            "Re-mount and re-scan the TF card. Use after the user swaps the card, adds files to it, "
-            "or when self.sd_music.list says the card is not detected but the user just inserted it.",
-            PropertyList(),
-            [](const PropertyList&) -> ReturnValue {
-                auto& lib = SdMusicLibrary::getInstance();
-                std::string err;
-                if (!lib.rescan(err)) {
-                    return err;
-                }
-                char msg[128];
-                snprintf(msg, sizeof(msg), "已重新扫描 TF 卡，共 %d 首，目录 %s",
-                         lib.count(), lib.scannedDir().c_str());
-                return std::string(msg);
-            });
     }
 
     void InitializeLcdDisplay() {
